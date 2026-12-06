@@ -123,7 +123,13 @@ indexer's block choice are discrete, so tiny numerical differences can flip a ne
   products (FMOPA) into the four ZA tiles, and the partial sums of every 128 columns are combined
   in double precision, which keeps the error at float32 round-off. This is about 2.4× the
   throughput of the NEON batch kernel (1.2 against 0.5 trillion multiply-adds per second); narrow
-  batches, where a 16-vector tile would be mostly empty, stay on NEON.
+  batches, where a 16-vector tile would be mostly empty, stay on NEON. Attention is batched the
+  same way: the queries of all heads that share a key/value head form one product against the
+  key cache, the score rows are turned into weights in place, and the weights multiply the value
+  cache as a second product.
+* **The DeltaNet memory update** (a rank-one write and a read of a 128×128 state per head and
+  token) walks the state in 16-column blocks so its sums stay in registers, and the same pass
+  already answers the next token's key, so a batch touches each state once per token.
 * **Exact state handling**: the DeltaNet memories, convolution histories, attention caches and
   indexer blocks can be snapshotted and restored, which is how the chat rewinds when the template
   re-renders an earlier turn.
