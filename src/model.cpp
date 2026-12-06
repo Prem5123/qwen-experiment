@@ -558,7 +558,8 @@ struct Context::Impl {
     uint64_t min_cost = 1u << 20;  // smallest task of a matrix-unit region (see neon_cost)
 
     // PLE
-    FBuf ple_emb, ple_key, ple_val, ple_keyn, ple_qn, ple_gv, ple_gvn, ple_y, ple_hist;
+    FBuf ple_emb, ple_key, ple_val, ple_gv, ple_gvn, ple_hist;
+    std::vector<FBuf> thr_tmp;  // per thread: H * D floats of scratch
     uint32_t ple_head = 0;
     std::vector<uint32_t> ple_rows;  // [cap][heads]
 
@@ -594,6 +595,8 @@ struct Context::Impl {
             }
         }
         thr_scores.resize(tp.size());
+        thr_tmp.resize(tp.size());
+        for (auto& b : thr_tmp) b.resize(HD);
         inv_freq.resize(half); rcos2.resize(half); rsin2.resize(half);
         for (uint32_t i = 0; i < half; i++)
             inv_freq[i] = 1.0f / std::pow(c.rope_theta, static_cast<float>(2 * i) / static_cast<float>(c.rope_dim));
@@ -635,8 +638,7 @@ struct Context::Impl {
         jobs.resize(2 * b * KU + 8);
         if (c.ple_layer >= 0) {
             ple_emb.resize(b * D); ple_key.resize(b * HD); ple_val.resize(b * D);
-            ple_keyn.resize(HD); ple_qn.resize(HD); ple_gv.resize(HD); ple_y.resize(HD);
-            ple_gvn.resize(b * HD);
+            ple_gv.resize(b * HD); ple_gvn.resize(b * HD);
             ple_rows.resize(b * ple_heads);
         }
     }
@@ -713,6 +715,16 @@ struct Context::Impl {
             return;
         }
         tp.parallel_for(B - b0, [&](uint32_t i, int) { f(b0 + i); });
+    }
+
+    // Same, also passing the index of the executing thread.
+    template <class Fn>
+    void each_token_t(uint32_t b0, uint32_t B, Fn&& f) {
+        if (B - b0 == 1) {
+            f(b0, 0);
+            return;
+        }
+        tp.parallel_for(B - b0, [&](uint32_t i, int tid) { f(b0 + i, tid); });
     }
 
     // Work per parallel task for a region of `total` weight-bytes-times-vectors: several tasks
@@ -1151,12 +1163,7 @@ struct Context::Impl {
                     float* cob = co + size_t(b) * conv_dim;
                     const float* hp[8];
                     for (uint32_t j = 0; j + 1 < CK; j++) hp[j] = prev(b, CK - 1 - j);
-                    for (uint32_t ch = 0; ch < conv_dim; ch++) {
-                        const float* w = cw + size_t(ch) * CK;
-                        float a = w[CK - 1] * cur[ch];
-                        for (uint32_t j = 0; j + 1 < CK; j++) a += w[j] * hp[j][ch];
-                        cob[ch] = a;
-                    }
+                    conv_taps(cob, cw, CK, cur, hp, 0, conv_dim);
                     silu_inplace(cob, conv_dim);
                     sigmoid_inplace(raw + size_t(b) * QZ + conv_dim, QZ - conv_dim);
                 });
@@ -1184,12 +1191,7 @@ struct Context::Impl {
                     if (c1 > r0) {
                         const float* hp[8];
                         for (uint32_t j = 0; j + 1 < CK; j++) hp[j] = prev(0, CK - 1 - j);
-                        for (uint32_t ch = r0; ch < c1; ch++) {
-                            const float* w = cw + size_t(ch) * CK;
-                            float a = w[CK - 1] * raw[ch];
-                            for (uint32_t j = 0; j + 1 < CK; j++) a += w[j] * hp[j][ch];
-                            co[ch] = a;
-                        }
+                        conv_taps(co, cw, CK, raw, hp, r0, c1);
                         silu_inplace(co + r0, c1 - r0);
                         // the token's (pre-conv) inputs replace the oldest history entry, which
                         // the conv above has just read for these channels
@@ -1725,39 +1727,42 @@ struct Context::Impl {
         run_jobs(jb, 2, after_stage);
         const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(D));
         const float* cw = L.ple_conv_w.data();
-        for (uint32_t b = 0; b < B; b++) {
-            float* hcb = hc.p + size_t(b) * HD;
+        // per token: gate the shared value by key/query agreement, per stream
+        each_token_t(0, B, [&](uint32_t b, int tid) {
+            const float* hcb = hc.p + size_t(b) * HD;
             const float* key = ple_key.p + size_t(b) * HD;
             const float* val = ple_val.p + size_t(b) * D;
+            float* gv = ple_gv.p + size_t(b) * HD;
             float* gvn = ple_gvn.p + size_t(b) * HD;
+            float* keyn = thr_tmp[tid].p;
+            float* qn_ = keyn + D;
             for (uint32_t s = 0; s < H; s++) {
-                rmsnorm(ple_keyn.p + s * D, key + s * D, L.ple_norm_key.data() + s * D, D, c.norm_eps);
-                rmsnorm(ple_qn.p + s * D, hcb + s * D, L.ple_norm_query.data() + s * D, D, c.norm_eps);
-                float g = vdot(ple_keyn.p + s * D, ple_qn.p + s * D, D) * inv_sqrt_d;
+                rmsnorm(keyn, key + s * D, L.ple_norm_key.data() + s * D, D, c.norm_eps);
+                rmsnorm(qn_, hcb + s * D, L.ple_norm_query.data() + s * D, D, c.norm_eps);
+                float g = vdot(keyn, qn_, D) * inv_sqrt_d;
                 // signed square root, then a sigmoid gate on the shared value
                 const float mag = std::sqrt(std::max(std::fabs(g), 1e-6f));
                 g = g > 0 ? mag : (g < 0 ? -mag : 0.0f);
                 const float gate = sigmoid1(g);
-                for (uint32_t d = 0; d < D; d++) ple_gv[s * D + d] = gate * val[d];
-                rmsnorm(gvn + s * D, ple_gv.p + s * D, L.ple_norm_conv.data() + s * D, D, c.norm_eps);
+                for (uint32_t d = 0; d < D; d++) gv[s * D + d] = gate * val[d];
+                rmsnorm(gvn + s * D, gv + s * D, L.ple_norm_conv.data() + s * D, D, c.norm_eps);
             }
-            // dilated causal depthwise conv over time (taps `ngram_size` steps apart) + SiLU
+        });
+        // dilated causal depthwise conv over time (taps `ngram_size` steps apart) + SiLU
+        each_token_t(0, B, [&](uint32_t b, int tid) {
+            float* hcb = hc.p + size_t(b) * HD;
+            const float* gv = ple_gv.p + size_t(b) * HD;
             const float* hp[8];
             for (uint32_t j = 0; j + 1 < PK; j++) {
                 const uint32_t lag = (PK - 1 - j) * dil;
                 hp[j] = b >= lag ? ple_gvn.p + size_t(b - lag) * HD
                                  : ple_hist.p + size_t((ple_head + ple_slots - (lag - b)) % ple_slots) * HD;
             }
-            float* yv = ple_y.p;
-            for (uint32_t ch = 0; ch < HD; ch++) {
-                const float* w = cw + size_t(ch) * PK;
-                float a = w[PK - 1] * gvn[ch];
-                for (uint32_t j = 0; j + 1 < PK; j++) a += w[j] * hp[j][ch];
-                yv[ch] = a;
-            }
+            float* yv = thr_tmp[tid].p;
+            conv_taps(yv, cw, PK, ple_gvn.p + size_t(b) * HD, hp, 0, HD);
             silu_inplace(yv, HD);
-            for (uint32_t ch = 0; ch < HD; ch++) hcb[ch] += ple_gv[ch] + yv[ch];
-        }
+            for (uint32_t ch = 0; ch < HD; ch++) hcb[ch] += gv[ch] + yv[ch];
+        });
         for (uint32_t b = B > ple_slots ? B - ple_slots : 0; b < B; b++) {
             std::memcpy(ple_hist.p + size_t(ple_head) * HD, ple_gvn.p + size_t(b) * HD, HD * sizeof(float));
             ple_head = (ple_head + 1) % ple_slots;

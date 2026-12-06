@@ -82,6 +82,46 @@ static inline void stream_mean(float* out, const float* m, size_t n, size_t stri
     }
 }
 
+// Causal depthwise convolution over time for channels [c0, c1):
+//   out[ch] = w[ch][K-1] * cur[ch] + sum_{j < K-1} w[ch][j] * hist[j][ch]
+// (w holds K taps per channel; hist[j] is the input K-1-j steps back). Per channel: one product,
+// then fused multiply-adds for j = 0 .. K-2.
+static inline void conv_taps(float* out, const float* w, uint32_t K, const float* cur, const float* const* hist,
+                             uint32_t c0, uint32_t c1) {
+    uint32_t ch = c0;
+    if (K == 4) {
+        for (; ch + 4 <= c1; ch += 4) {
+            const float32x4x4_t t = vld4q_f32(w + size_t(ch) * 4);  // t.val[j] = tap j of 4 channels
+            float32x4_t a = vmulq_f32(t.val[3], vld1q_f32(cur + ch));
+            a = vfmaq_f32(a, t.val[0], vld1q_f32(hist[0] + ch));
+            a = vfmaq_f32(a, t.val[1], vld1q_f32(hist[1] + ch));
+            a = vfmaq_f32(a, t.val[2], vld1q_f32(hist[2] + ch));
+            vst1q_f32(out + ch, a);
+        }
+    } else if (K == 3) {
+        for (; ch + 4 <= c1; ch += 4) {
+            const float32x4x3_t t = vld3q_f32(w + size_t(ch) * 3);
+            float32x4_t a = vmulq_f32(t.val[2], vld1q_f32(cur + ch));
+            a = vfmaq_f32(a, t.val[0], vld1q_f32(hist[0] + ch));
+            a = vfmaq_f32(a, t.val[1], vld1q_f32(hist[1] + ch));
+            vst1q_f32(out + ch, a);
+        }
+    } else if (K == 2) {
+        for (; ch + 4 <= c1; ch += 4) {
+            const float32x4x2_t t = vld2q_f32(w + size_t(ch) * 2);
+            float32x4_t a = vmulq_f32(t.val[1], vld1q_f32(cur + ch));
+            a = vfmaq_f32(a, t.val[0], vld1q_f32(hist[0] + ch));
+            vst1q_f32(out + ch, a);
+        }
+    }
+    for (; ch < c1; ch++) {
+        const float* wc = w + size_t(ch) * K;
+        float a = wc[K - 1] * cur[ch];
+        for (uint32_t j = 0; j + 1 < K; j++) a = std::fma(wc[j], hist[j][ch], a);
+        out[ch] = a;
+    }
+}
+
 // ---- Gated DeltaNet state (S: n rows of n floats; row i belongs to key element i) -----------
 // For every output element the operations and their order are those of a plain row-by-row loop.
 
