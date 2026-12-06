@@ -157,6 +157,9 @@ indexer's block choice are discrete, so tiny numerical differences can flip a ne
 ./build/tests/test_kernels      # every kernel vs a float64 reference, on real and synthetic tensors
 ./build/tests/test_tokenizer    # tokenizer and chat template vs reference vectors
 ./build/tests/test_threadpool   # every task runs exactly once, 1..40 threads
+./build/tests/selfcheck -m models/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf
+                                # the four evaluation paths (float32, fixed-point, NEON batch,
+                                # SME batch) against each other on a 258-token text
 ```
 
 End-to-end, the logits were compared with llama.cpp b13024 evaluating the same token ids on the

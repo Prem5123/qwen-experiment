@@ -946,6 +946,7 @@ struct Context::Impl {
                     if (j.nb == 1) {
                         in.X = j.rows[0];
                     } else {
+                        if (!j.gather) fatal("run_jobs: a job with inputs by pointer needs a gather buffer");
                         bool have = false;
                         for (int p = i - 1; p >= lo && !have; p--) have = !jin[p].t && jb[p].rows && same_input(jb[p], j);
                         if (!have) prep_gather(j.rows, j.gather, j.xs, j.W.cols, j.nb);
@@ -1324,9 +1325,11 @@ struct Context::Impl {
                     for (uint32_t d = 0; d < hd; d++) t[size_t(d) * vt_cols + j] = v[size_t(j) * hd + d];
             });
         }
-        const uint32_t T = std::clamp<uint32_t>(((1u << 20) / n_max) & ~15u, 16, 256);
-        for (uint32_t t0 = 0; t0 < B; t0 += T) {
-            const uint32_t t1 = std::min(B, t0 + T), nt = t1 - t0;
+        // (chunks of equal size, so that none is too narrow for the matrix unit)
+        const uint32_t t_max = std::clamp<uint32_t>(((1u << 20) / n_max) & ~15u, 16, 256);
+        const uint32_t n_chunks = (B + t_max - 1) / t_max;
+        for (uint32_t ci = 0, t0 = 0; ci < n_chunks; ci++) {
+            const uint32_t nt = (B - t0 + (n_chunks - ci) - 1) / (n_chunks - ci), t1 = t0 + nt;
             const uint32_t nv = nt * rep;   // query vectors per KV head
             const uint32_t n_c = p0 + t1;   // positions visible to this chunk
             const size_t ys = n_c;
@@ -1388,6 +1391,7 @@ struct Context::Impl {
                     vmul(oh.p + size_t(t) * NH * hd + size_t(h) * hd, a, g, hd);
                 }
             });
+            t0 = t1;
         }
     }
 
