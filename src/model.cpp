@@ -481,6 +481,8 @@ struct Context::Impl {
     std::vector<Attn> attn;
     FBuf qg, kcur, vcur, iq, ik, qn, oh, iqn, itmp, rcos, rsin;
     std::vector<FBuf> thr_scores;
+    FBuf a_sc, a_out, a_vt;                  // batched attention: scores/weights, mixed values, values transposed
+    std::vector<const float*> a_q;           // ... and the query vectors by pointer
     std::vector<std::vector<uint32_t>> sel;  // per batch token: attended positions when sparse
     std::vector<uint8_t> sel_full;           // per batch token: 1 = attend to the whole prefix
     std::vector<std::pair<float, uint32_t>> grp;
@@ -1302,6 +1304,94 @@ struct Context::Impl {
         for (uint32_t i = G * ratio; i < n; i++) out_sel.push_back(i);
     }
 
+    // Scores and value mixing of a wide batch as matrix products on the matrix unit. All query
+    // heads that share a KV head form one batch against its keys (S = Q K^T); every score row
+    // is turned into attention weights in place (zero outside the positions its token attends
+    // to) and the weights then multiply the values (O = P V). Tokens are taken in chunks that
+    // keep the score matrices in the tens of megabytes.
+    void attn_core_batch(Attn& st, uint32_t B) {
+        const uint32_t p0 = n_past, n_max = p0 + B, rep = NH / NKV;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        // values transposed (a_vt[g][d][j] = V[g][j][d]): the form the product kernel reads
+        const size_t vt_cols = (size_t(n_max) + 63) & ~size_t(63);
+        if (a_vt.n < size_t(NKV) * hd * vt_cols) a_vt.resize(size_t(NKV) * hd * vt_cols);
+        {
+            const uint32_t per = 64, nt = (n_max + per - 1) / per;
+            tp.parallel_for(NKV * nt, [&](uint32_t i, int) {
+                const uint32_t g = i / nt, j0 = (i % nt) * per, j1 = std::min(n_max, j0 + per);
+                const float* v = st.V[g].data();
+                float* t = a_vt.p + size_t(g) * hd * vt_cols;
+                for (uint32_t j = j0; j < j1; j++)
+                    for (uint32_t d = 0; d < hd; d++) t[size_t(d) * vt_cols + j] = v[size_t(j) * hd + d];
+            });
+        }
+        const uint32_t T = std::clamp<uint32_t>(((1u << 20) / n_max) & ~15u, 16, 256);
+        for (uint32_t t0 = 0; t0 < B; t0 += T) {
+            const uint32_t t1 = std::min(B, t0 + T), nt = t1 - t0;
+            const uint32_t nv = nt * rep;   // query vectors per KV head
+            const uint32_t n_c = p0 + t1;   // positions visible to this chunk
+            const size_t ys = n_c;
+            if (a_sc.n < size_t(NKV) * nv * ys) a_sc.resize(size_t(NKV) * nv * ys);
+            if (a_out.n < size_t(NKV) * nv * hd) a_out.resize(size_t(NKV) * nv * hd);
+            if (a_q.size() < size_t(NKV) * nv) a_q.resize(size_t(NKV) * nv);
+            // scores of every query of the chunk against the keys of its KV head
+            Job js[8], jv[8];
+            for (uint32_t g = 0; g < NKV; g++) {
+                for (uint32_t v = 0; v < nv; v++)
+                    a_q[size_t(g) * nv + v] = qn.p + size_t(t0 + v / rep) * NH * hd + size_t(g * rep + v % rep) * hd;
+                js[g] = Job{Mat{GType::F32, reinterpret_cast<const uint8_t*>(st.K[g].data()), n_c, hd, uint64_t(hd) * 4},
+                            nullptr, hd, a_sc.p + size_t(g) * nv * ys, ys, nv, a_q.data() + size_t(g) * nv, nullptr};
+                jv[g] = Job{Mat{GType::F32, reinterpret_cast<const uint8_t*>(a_vt.p + size_t(g) * hd * vt_cols), hd, n_c,
+                                uint64_t(vt_cols) * 4},
+                            a_sc.p + size_t(g) * nv * ys, ys, a_out.p + size_t(g) * nv * hd, hd, nv};
+            }
+            run_jobs(js, static_cast<int>(NKV));
+            // softmax over the attended positions of each query, zero elsewhere
+            tp.parallel_for(NKV * nt, [&](uint32_t i, int tid) {
+                const uint32_t g = i / nt, tl = i % nt, t = t0 + tl, n = p0 + t + 1;
+                const bool full = sel_full[t];
+                for (uint32_t r = 0; r < rep; r++) {
+                    float* sc = a_sc.p + (size_t(g) * nv + size_t(tl) * rep + r) * ys;
+                    if (full) {
+                        float mx = sc[0];
+                        for (uint32_t j = 1; j < n; j++) mx = std::max(mx, sc[j]);
+                        for (uint32_t j = 0; j < n; j++) sc[j] = (sc[j] - mx) * scale;
+                        exp_inplace(sc, n);
+                        float sum = 0;
+                        for (uint32_t j = 0; j < n; j++) sum += sc[j];
+                        vscale(sc, 1.0f / sum, n);
+                        std::memset(sc + n, 0, size_t(n_c - n) * sizeof(float));
+                    } else {
+                        const uint32_t* sl = sel[t].data();
+                        const uint32_t nsel = static_cast<uint32_t>(sel[t].size());
+                        float* w = thr_scores[tid].p;
+                        float mx = sc[sl[0]];
+                        for (uint32_t j = 1; j < nsel; j++) mx = std::max(mx, sc[sl[j]]);
+                        for (uint32_t j = 0; j < nsel; j++) w[j] = (sc[sl[j]] - mx) * scale;
+                        exp_inplace(w, nsel);
+                        float sum = 0;
+                        for (uint32_t j = 0; j < nsel; j++) sum += w[j];
+                        const float inv = 1.0f / sum;
+                        std::memset(sc, 0, size_t(n_c) * sizeof(float));
+                        for (uint32_t j = 0; j < nsel; j++) sc[sl[j]] = w[j] * inv;
+                    }
+                }
+            });
+            run_jobs(jv, static_cast<int>(NKV));
+            // per-element sigmoid output gate (second half of each head's q projection)
+            tp.parallel_for(nt, [&](uint32_t tl, int) {
+                const uint32_t t = t0 + tl;
+                for (uint32_t h = 0; h < NH; h++) {
+                    const float* a = a_out.p + (size_t(h / rep) * nv + size_t(tl) * rep + h % rep) * hd;
+                    float g[512];
+                    std::memcpy(g, qg.p + size_t(t) * QG + size_t(h) * 2 * hd + hd, hd * sizeof(float));
+                    sigmoid_inplace(g, hd);
+                    vmul(oh.p + size_t(t) * NH * hd + size_t(h) * hd, a, g, hd);
+                }
+            });
+        }
+    }
+
     // ---- Qwen Sparse Attention ------------------------------------------------------------
     // Causal attention where, once the context exceeds the budget, a light-weight indexer
     // scores mean-pooled blocks of `idx_ratio` tokens and only the best blocks (plus the
@@ -1375,6 +1465,10 @@ struct Context::Impl {
                 if (buf.size() < n_max) buf.resize(std::max<size_t>(n_max, buf.size() * 2));
             const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
             const uint32_t rep = NH / NKV;
+            // wide batches whose context is not far beyond the attention budget: dense products
+            if (sme && B >= 32 && NKV <= 8 && NH % NKV == 0 && n_max <= 4 * std::max<uint32_t>(c.idx_budget, 512)) {
+                attn_core_batch(st, B);
+            } else {
             then(lhint[l].mix_out);
             tp.parallel_for(B * NH, [&](uint32_t i, int tid) {
                 const uint32_t b = i / NH, h = i % NH, kvh = h / rep;
@@ -1412,6 +1506,7 @@ struct Context::Impl {
                 sigmoid_inplace(g, hd);
                 vmul(o, o, g, hd);
             });
+            }
         }
         {
             Tm tm(prof.attn_out);

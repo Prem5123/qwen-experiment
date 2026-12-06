@@ -53,13 +53,16 @@ otherwise idle.
 
 | | q4 (CPU) | llama.cpp b13024 (Metal GPU) |
 |---|---|---|
-| generation | 56–57 tokens/s | 53 tokens/s (57–60 with its speculative decoding) |
+| generation | 56–57 tokens/s | 53–55 tokens/s (57–60 with its speculative decoding) |
 | generation with `--exact` | 45–46 tokens/s | – |
-| prompt reading, 75-token prompt | 200 tokens/s | 237–393 tokens/s |
-| prompt reading, 1,300-token prompt | 250–265 tokens/s | (range over prompt lengths) |
+| prompt reading, 75-token prompt | 200 tokens/s | 510 tokens/s |
+| prompt reading, 1,300-token prompt | 265–280 tokens/s | 1,070–1,210 tokens/s |
 
-For reference, llama.cpp's CPU backend on this machine generates 37 tokens/s and reads prompts
-at 65 tokens/s.
+Generation is where this engine is ahead: it is limited by memory bandwidth, which the CPU cores
+use as well as the GPU does. Prompt reading is limited by raw multiply-add throughput, and there
+the GPU has about three times the capacity of the CPU's matrix unit, so llama.cpp's GPU path
+reads long prompts about four times faster than `q4` does today. For reference, llama.cpp's CPU
+backend on this machine generates 37 tokens/s and reads prompts at 65 tokens/s.
 
 The comparison column is llama.cpp release b13024 (the first release with this architecture) on
 the same machine and files, with its Metal GPU backend; it was used during development as a
@@ -180,8 +183,9 @@ Two findings from this work are worth knowing if you compare engines for this mo
   bandwidth-bound design a two-token pass costs 1.5× a one-token pass, and llama.cpp's own
   use of the draft head accepted 44 % of its drafted tokens on the test prompt, so the gain would
   be a few percent at best.
-* A GPU backend. The CPU cores and the GPU share the same ~290 GB/s of memory bandwidth, which is
-  the limit for generation, so a GPU path would not generate faster.
+* A GPU backend. The CPU cores and the GPU share the same memory bandwidth, which is the limit
+  for generation, so a GPU path would not generate faster; it would read prompts faster (see
+  the performance table).
 * An HTTP server.
 
 The engine is tuned for, and has only been run on, Apple Silicon with the M5 generation's

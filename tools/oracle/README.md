@@ -258,5 +258,13 @@ without any sampler; the CLI/server runs use temperature 0 (greedy). Prompt file
 | llama-cli GPU + MTP (`--spec-type draft-mtp`) | 151 t/s | 57.2 t/s (identical text) |
 | llama-server GPU + MTP | – | 60.5 t/s, draft acceptance 43.6 % (112/257), mean accepted length 2.30 |
 
+Prompt processing on the GPU grows strongly with the prompt length (the rows above use ~50-token prompts, where
+fixed costs dominate):
+
+| config | prompt processing |
+|---|---|
+| `llama-bench -p 75,256,1321 -n 0 -r 3` (GPU) | pp75 512 ± 6 t/s, pp256 1011 ± 18 t/s, pp1321 1212 ± 2 t/s |
+| `llama-cli -f <1321-token prompt> -n 8 --temp 0 -st --simple-io -c 4096 --reasoning off` (GPU) | 1067–1080 t/s |
+
 Do not use CPU repacking (`--repack 1`, the llama-bench default) on this 48 GB machine: it copies the ~27 GB of CPU
 weights into anonymous memory and the machine starts swapping.
