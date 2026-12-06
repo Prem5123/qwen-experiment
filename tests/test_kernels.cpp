@@ -888,7 +888,7 @@ void test_matmat_sme() {
     const std::vector<uint32_t> small = {1, 2, 3, 5, 8, 15, 16, 17, 31, 33, 48, 64, 65, 70};
     const Spec specs[] = {
         {GType::Q8_0, 37, 2048, small},     {GType::Q6_K, 37, 2048, small},   {GType::F32, 37, 2048, small},
-        {GType::BF16, 37, 2048, small},     {GType::Q8_0, 260, 8192, {16, 33}}, {GType::Q6_K, 70, 512, {1, 8, 24, 256}},
+        {GType::BF16, 37, 2048, small},     {GType::Q8_0, 260, 8192, {16, 33, 130}},{GType::Q6_K, 70, 512, {1, 8, 24, 256}},
         {GType::Q8_0, 300, 256, {7, 64, 256}}, {GType::F32, 21, 100, {1, 5, 19}}, {GType::BF16, 33, 1000, {3, 40}},
         {GType::Q8_0, 48, 4096, {256}},     {GType::BF16, 20, 2048, {256}},
     };
@@ -1025,7 +1025,161 @@ void test_matmat_sme() {
             for (uint32_t r = 3; r < 37; ++r) ok &= fbits(Y[b * 40 + r]) == fbits(Yf[b * 40 + r]);
         CHECK(ok, "matmat_sme NEON fallback differs from matmat");
     }
-    std::printf("matmat_sme: %d shape/nb cases, row splits and threads bit-identical; xt_range splits, NaN/inf, fallback ok\n", cases);
+    // The fused decode-transpose panels (Q8_0, Q6_K) hold exactly the decoded values: same
+    // results as an F32 matrix of the decoded rows (several K segments for K = 8192).
+    for (GType t : {GType::Q8_0, GType::Q6_K}) {
+        for (auto [rows, K, nb] : {std::tuple<uint32_t, uint32_t, uint32_t>{37, 2048, 33}, {70, 8192, 20}, {5, 256, 64}}) {
+            std::vector<uint8_t> buf = random_matrix(t, rows, K, rng);
+            const Mat W = make_mat(t, buf, rows, K);
+            std::vector<float> dec(size_t(rows) * K);
+            for (uint32_t r = 0; r < rows; ++r) decode_row(W, r, dec.data() + size_t(r) * K);
+            Mat F{GType::F32, reinterpret_cast<const uint8_t*>(dec.data()), rows, K, uint64_t(K) * 4};
+            std::vector<float> X(size_t(nb) * K);
+            std::normal_distribution<float> nd;
+            for (auto& v : X) v = nd(rng);
+            build_xt(x, X, K, nb);
+            std::vector<float> Y(size_t(nb) * rows), Yf(size_t(nb) * rows);
+            matmat_sme(W, x, Y.data(), rows, 0, rows);
+            matmat_sme(F, x, Yf.data(), rows, 0, rows);
+            CHECK(std::memcmp(Y.data(), Yf.data(), Y.size() * 4) == 0, "matmat_sme %s %ux%u: panel differs from the decoded rows",
+                  gtype_name(t), rows, K);
+        }
+    }
+    std::printf("matmat_sme: %d shape/nb cases, row splits and threads bit-identical; xt_range splits, NaN/inf, fallback, "
+                "fused panels ok\n", cases);
+}
+
+// matmat_sme_t: transposed float32 weights read in place.
+void test_matmat_sme_t() {
+    std::mt19937 rng(77);
+    struct Spec { uint32_t rows, stride, K; std::vector<uint32_t> nbs; bool probs; };
+    const Spec specs[] = {
+        {256, 256, 512, {16, 64}, true}, {256, 256, 2048, {33}, true}, {256, 256, 8192, {16, 70}, true}, {256, 256, 300, {48}, false},
+        {40, 48, 300, {1, 17}, false},   {7, 16, 100, {5}, false},       {100, 112, 3000, {20}, false}, {130, 160, 1024, {64}, false},
+    };
+    ErrStats st, stp;
+    int cases = 0;
+    for (const Spec& sp : specs) {
+        const uint32_t K = sp.K;
+        // Wt[k][i]; the stride padding is NaN (must not leak into results).
+        std::vector<float> Wt(size_t(K) * sp.stride + 64, NAN);
+        std::normal_distribution<float> nd;
+        for (uint32_t k = 0; k < K; ++k)
+            for (uint32_t i = 0; i < sp.rows; ++i) Wt[size_t(k) * sp.stride + i] = nd(rng) * (k % 7 == 3 ? 20.0f : 1.0f);
+        // Column norms of W = rows of the product.
+        std::vector<double> wn(sp.rows, 0.0);
+        for (uint32_t k = 0; k < K; ++k)
+            for (uint32_t i = 0; i < sp.rows; ++i) wn[i] += double(Wt[size_t(k) * sp.stride + i]) * Wt[size_t(k) * sp.stride + i];
+        // The same matrix as a row-major F32 Mat: matmat_sme must give identical bits.
+        std::vector<float> Wr(size_t(sp.rows) * K);
+        for (uint32_t i = 0; i < sp.rows; ++i)
+            for (uint32_t k = 0; k < K; ++k) Wr[size_t(i) * K + k] = Wt[size_t(k) * sp.stride + i];
+        const Mat F{GType::F32, reinterpret_cast<const uint8_t*>(Wr.data()), sp.rows, K, uint64_t(K) * 4};
+        for (uint32_t nb : sp.nbs) {
+            std::vector<float> X(size_t(nb) * K), xv(K);
+            for (uint32_t b = 0; b < nb; ++b) {
+                if (sp.probs) {  // softmax of gaussian logits (sd 3): positive, a few large
+                    double s = 0;
+                    for (auto& v : xv) s += (v = std::exp(3.0f * nd(rng)));
+                    for (auto& v : xv) v = float(v / s);
+                } else {
+                    const Dist d = Dist((b + cases) % 3);
+                    fill_act(xv, K < 1024 && d == Dist::Sparse ? Dist::Heavy : d, rng);
+                }
+                std::copy(xv.begin(), xv.end(), X.begin() + size_t(b) * K);
+            }
+            XT x;
+            build_xt(x, X, K, nb);
+            const size_t ys = sp.rows + 5;
+            std::vector<float> Y(size_t(nb) * ys, -7.0f), Ys(Y), Yt(Y), Ym(Y);
+            matmat_sme_t(Wt.data(), sp.stride, sp.rows, x, Y.data(), ys, 0, sp.rows, 0, nb);
+            bool pad = true;
+            for (uint32_t b = 0; b < nb; ++b)
+                for (uint32_t r = sp.rows; r < ys; ++r) pad &= Y[size_t(b) * ys + r] == -7.0f;
+            CHECK(pad, "matmat_sme_t wrote outside rows (%ux%u nb=%u)", sp.rows, K, nb);
+            std::vector<float> Yf(size_t(nb) * sp.rows);
+            matmat(F, X.data(), K, Yf.data(), sp.rows, nb, 0, sp.rows);
+            for (uint32_t b = 0; b < nb; ++b) {
+                double xn = 0;
+                for (uint32_t k = 0; k < K; ++k) xn += double(X[size_t(b) * K + k]) * X[size_t(b) * K + k];
+                for (uint32_t r = 0; r < sp.rows; ++r) {
+                    double ref = 0;
+                    for (uint32_t k = 0; k < K; ++k) ref += double(Wt[size_t(k) * sp.stride + r]) * X[size_t(b) * K + k];
+                    const double scale = std::sqrt(wn[r] * xn);
+                    const float y = Y[size_t(b) * ys + r];
+                    CHECK(std::isfinite(y), "matmat_sme_t non-finite result row %u vector %u", r, b);
+                    if (scale > 0) (sp.probs ? stp : st).add(std::fabs(y - ref) / scale, std::fabs(Yf[size_t(b) * sp.rows + r] - ref) / scale);
+                    else CHECK(y == 0.0f, "matmat_sme_t: zero vector gave %g", y);
+                }
+            }
+            // Random row splits (any r0) x vector splits: identical.
+            for (uint32_t v = 0; v < nb;) {
+                const uint32_t ve = std::min(nb, v + 16 * (1 + uint32_t(rng() % 3)));
+                for (uint32_t a = 0; a < sp.rows;) {
+                    const uint32_t e = std::min(sp.rows, a + 1 + uint32_t(rng() % 90));
+                    matmat_sme_t(Wt.data(), sp.stride, sp.rows, x, Ys.data(), ys, a, e, v, ve);
+                    a = e;
+                }
+                v = ve;
+            }
+            CHECK(std::memcmp(Ys.data(), Y.data(), Y.size() * 4) == 0, "matmat_sme_t splits differ (%ux%u nb=%u)", sp.rows, K, nb);
+            // Threads: 64-row x 16-vector tasks.
+            {
+                ThreadPool tp(1 + cases % 12);
+                const uint32_t nr = (sp.rows + 63) / 64, nv = (nb + 15) / 16;
+                tp.parallel_for(nr * nv, [&](uint32_t t, int) {
+                    const uint32_t r0 = (t % nr) * 64, v0 = (t / nr) * 16;
+                    matmat_sme_t(Wt.data(), sp.stride, sp.rows, x, Yt.data(), ys, r0, std::min(sp.rows, r0 + 64), v0, v0 + 16);
+                });
+            }
+            CHECK(std::memcmp(Yt.data(), Y.data(), Y.size() * 4) == 0, "matmat_sme_t threaded differs (%ux%u nb=%u)", sp.rows, K, nb);
+            {
+                // multi-job driver: two jobs (the same product into two outputs), any thread count
+                ThreadPool tp(1 + (cases * 5) % 16);
+                std::vector<float> Y2(Y.size(), -7.0f);
+                std::fill(Yt.begin(), Yt.end(), -7.0f);
+                const MatMatSmeTJob jobs[2] = {{Wt.data(), sp.stride, sp.rows, &x, Yt.data(), ys}, {Wt.data(), sp.stride, sp.rows, &x, Y2.data(), ys}};
+                matmat_sme_t_multi(tp, jobs, 2);
+                CHECK(std::memcmp(Yt.data(), Y.data(), Y.size() * 4) == 0 && std::memcmp(Y2.data(), Y.data(), Y.size() * 4) == 0,
+                      "matmat_sme_t_multi differs (%ux%u nb=%u)", sp.rows, K, nb);
+            }
+            matmat_sme(F, x, Ym.data(), ys, 0, sp.rows);
+            CHECK(std::memcmp(Ym.data(), Y.data(), Y.size() * 4) == 0, "matmat_sme_t differs from matmat_sme on the same F32 matrix (%ux%u nb=%u)",
+                  sp.rows, K, nb);
+            // NEON fallback layout: accurate (double accumulation), not bit-identical.
+            if (cases % 3 == 0) {
+                XT f;
+                xt_begin(f, K, nb);
+                f.sme = false;
+                f.nbp = K;
+                xt_range(X.data(), K, f, 0, K);
+                std::vector<float> Yf(size_t(nb) * ys, -7.0f);
+                matmat_sme_t(Wt.data(), sp.stride, sp.rows, f, Yf.data(), ys, 3, sp.rows, 0, nb);
+                double worst = 0;
+                bool pad2 = true;
+                for (uint32_t b = 0; b < nb; ++b) {
+                    for (uint32_t r = 0; r < 3; ++r) pad2 &= Yf[size_t(b) * ys + r] == -7.0f;
+                    double xn = 0;
+                    for (uint32_t k = 0; k < K; ++k) xn += double(X[size_t(b) * K + k]) * X[size_t(b) * K + k];
+                    for (uint32_t r = 3; r < sp.rows; ++r) {
+                        double ref = 0;
+                        for (uint32_t k = 0; k < K; ++k) ref += double(Wt[size_t(k) * sp.stride + r]) * X[size_t(b) * K + k];
+                        const double scale = std::sqrt(wn[r] * xn);
+                        if (scale > 0) worst = std::max(worst, std::fabs(Yf[size_t(b) * ys + r] - ref) / scale);
+                    }
+                }
+                CHECK(pad2 && worst <= 1e-7, "matmat_sme_t fallback: max error %.3g (%ux%u nb=%u)", worst, sp.rows, K, nb);
+            }
+            ++cases;
+        }
+    }
+    std::printf("matmat_sme_t: %d cases; gauss/heavy/zero+denormal max %.2e rms %.2e of |w||x| (matmat max %.1e rms %.1e); softmax "
+                "probabilities max %.2e rms %.2e (matmat max %.1e rms %.1e); splits, threads, = matmat_sme F32, fallback ok\n",
+                cases, st.max, st.rms(), st.max_float, st.rms_float(), stp.max, stp.rms(), stp.max_float, stp.rms_float());
+    CHECK(st.max <= kSmeMax && st.rms() <= 1e-8, "matmat_sme_t: error max %.3g rms %.3g", st.max, st.rms());
+    // Peaked probabilities: an output can be dominated by one term w x, which is rounded twice in
+    // float32 (its chunk partial, then the output): up to 2 x 2^-24 = 1.19e-7 of |w||x|.
+    CHECK(stp.max <= 1.3e-7 && stp.rms() <= 1e-8, "matmat_sme_t probabilities: error max %.3g rms %.3g", stp.max, stp.rms());
 }
 
 void test_matmat_sme_real(const GGUFFile& gf) {
@@ -1231,6 +1385,7 @@ int main(int argc, char** argv) {
     timed("quantize_act_range", test_quantize_range);
     timed("matmat", test_matmat);
     timed("matmat_sme", test_matmat_sme);
+    timed("matmat_sme_t", test_matmat_sme_t);
     timed("vector helpers", test_vector_helpers);
     timed("threadpool", test_threadpool);
     if (FILE* f = std::fopen(model.c_str(), "rb")) {

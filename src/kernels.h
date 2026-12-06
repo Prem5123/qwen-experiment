@@ -110,6 +110,16 @@ void matmat_sme(const Mat& W, const XT& x, float* Y, size_t ys, uint32_t r0, uin
 // split matrices with few rows across vectors too; results are identical to the full call.
 void matmat_sme(const Mat& W, const XT& x, float* Y, size_t ys, uint32_t r0, uint32_t r1, uint32_t v0, uint32_t v1);
 
+// Weights already float32 and transposed, read in place (no decode, no panel):
+//   Wt[k * stride + i] = W[i][k] for i < rows, k < K = x.n; Wt[k * stride + i] must be readable
+//   for i < rows rounded up to 16 (values there are ignored, NaN included).
+//   Y[b * ys + r] = sum_k Wt[k * stride + r] * x_b[k] for r in [r0, r1), b in [v0, v1).
+// Same accumulation scheme, determinism (any row / vector split) and fallback as matmat_sme;
+// v0 a multiple of 16, v1 clamped to nb. Rows are processed in 16-row groups aligned to
+// multiples of 16, so splits at multiples of 64 rows are the most efficient.
+void matmat_sme_t(const float* Wt, size_t stride, uint32_t rows, const XT& x, float* Y, size_t ys, uint32_t r0, uint32_t r1, uint32_t v0,
+                  uint32_t v1);
+
 struct MatMatSmeJob {
     Mat W;
     const XT* x = nullptr;
@@ -118,6 +128,18 @@ struct MatMatSmeJob {
 };
 // All jobs in one parallel region, rows split into 16-row-aligned, work-balanced tasks.
 void matmat_sme_multi(ThreadPool& tp, const MatMatSmeJob* jobs, int n_jobs);
+
+struct MatMatSmeTJob {
+    const float* Wt = nullptr;  // as matmat_sme_t: Wt[k * stride + i], K = x->n
+    size_t stride = 0;
+    uint32_t rows = 0;
+    const XT* x = nullptr;
+    float* Y = nullptr;
+    size_t ys = 0;
+};
+// All jobs (e.g. one per attention head) in one parallel region: tasks of 64 rows x vector
+// ranges (multiples of 16), ~4 per thread. Results identical to single calls.
+void matmat_sme_t_multi(ThreadPool& tp, const MatMatSmeTJob* jobs, int n_jobs);
 
 // ---- fixed-point activations (integer kernels) ------------------------------------------
 // A fixed-point copy of an activation vector, per 32-element sub-block k:

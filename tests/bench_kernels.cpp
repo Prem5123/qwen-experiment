@@ -230,8 +230,8 @@ void bench_sme(const GGUFFile& gf, const std::vector<int>& thread_counts, const 
         std::vector<std::vector<Mat>> calls;  // each call: several jobs (one per matrix)
         std::vector<uint32_t> nbs;
     };
-    const std::vector<uint32_t> dense_nb = {16, 32, 64, 128, 256, 512};
-    const std::vector<uint32_t> exp_nb = {1, 2, 4, 8, 12, 16, 24, 32, 64};
+    const std::vector<uint32_t> dense_nb = {16, 32, 64, 128, 256, 512, 1024};
+    const std::vector<uint32_t> exp_nb = {1, 2, 4, 8, 12, 16, 20, 24, 32, 48, 64};
     std::vector<Class> classes;
     auto layers = [&](const char* suffix, size_t max_n) {
         std::vector<std::vector<Mat>> c;
@@ -250,6 +250,20 @@ void bench_sme(const GGUFFile& gf, const std::vector<int>& thread_counts, const 
     classes.push_back({"hc up Q8_0 8192x256", layers("hc_attn_up.weight", 30), dense_nb});
     classes.push_back({"router F32 256x2048", layers("ffn_gate_inp.weight", 30), dense_nb});
     classes.push_back({"ple_key BF16 8192x2048", layers("ple_key.weight", 1), dense_nb});
+    // Attention score product: keys as an F32 matrix [positions][256] (synthetic, 4 heads/call).
+    static std::vector<std::vector<float>> keys;
+    if (keys.empty()) {
+        std::mt19937 rng(3);
+        std::normal_distribution<float> nd;
+        keys.assign(4, std::vector<float>(size_t(4096) * 256));
+        for (auto& k : keys)
+            for (auto& v : k) v = nd(rng);
+    }
+    {
+        std::vector<Mat> call;
+        for (auto& k : keys) call.push_back(Mat{GType::F32, reinterpret_cast<const uint8_t*>(k.data()), 4096, 256, 256 * 4});
+        classes.push_back({"scores F32 4096x256 (4 heads/call)", {call}, dense_nb});
+    }
     for (const char* k : {"ffn_gate_exps.weight", "ffn_down_exps.weight"}) {
         Class c{std::string(k[4] == 'g' ? "experts gate Q6_K 512x2048" : "experts down Q6_K 2048x512") + " (8/call)", {}, exp_nb};
         std::mt19937 rng(5);
@@ -335,6 +349,51 @@ void bench_sme(const GGUFFile& gf, const std::vector<int>& thread_counts, const 
                 std::printf("    ");
             }
             std::printf("\n");
+        }
+    }
+    // Attention value mixing: matmat_sme_t on V [positions][256] read in place (4 heads/call).
+    if (filter.empty() || std::string("value mixing matmat_sme_t").find(filter) != std::string::npos) {
+        std::printf("\nmatmat_sme_t_multi, value mixing out[b][d] = sum_j p[b][j] V[j][d], 256 rows, 4 heads/call, GMAC/s (best of 3)\n");
+        std::printf("%-12s %4s", "K", "nb");
+        for (int nt : thread_counts) std::printf("  %2dT", nt);
+        std::printf("\n");
+        for (uint32_t K : {512u, 2048u, 8192u}) {
+            std::mt19937 rng(K);
+            std::normal_distribution<float> nd;
+            std::vector<std::vector<float>> V(4, std::vector<float>(size_t(K) * 256 + 64));
+            for (auto& v : V)
+                for (auto& e : v) e = nd(rng);
+            for (uint32_t nb : {16u, 64u, 256u, 1024u}) {
+                std::vector<float> P(size_t(nb) * K);
+                for (auto& e : P) e = std::fabs(nd(rng)) / float(K);
+                std::vector<XT> xt(4);
+                std::vector<std::vector<float>> Y(4, std::vector<float>(size_t(nb) * 256));
+                std::vector<MatMatSmeTJob> jobs;
+                for (int h = 0; h < 4; ++h) {
+                    xt_begin(xt[h], K, nb);
+                    xt_range(P.data(), K, xt[h], 0, K);
+                    jobs.push_back({V[h].data(), 256, 256, &xt[h], Y[h].data(), 256});
+                }
+                std::printf("%-12u %4u", K, nb);
+                for (int nt : thread_counts) {
+                    ThreadPool tp(nt);
+                    matmat_sme_t_multi(tp, jobs.data(), 4);
+                    double best = 0;
+                    for (int trial = 0; trial < 3; ++trial) {
+                        int rounds = 0;
+                        const double t0 = now_sec();
+                        double t = t0;
+                        do {
+                            matmat_sme_t_multi(tp, jobs.data(), 4);
+                            ++rounds;
+                            t = now_sec();
+                        } while (t - t0 < 0.04);
+                        best = std::max(best, double(rounds) * 4.0 * 256 * K * nb / (t - t0) / 1e9);
+                    }
+                    std::printf(" %5.0f", best);
+                }
+                std::printf("\n");
+            }
         }
     }
     // Transposition cost (one thread).
