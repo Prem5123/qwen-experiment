@@ -454,7 +454,7 @@ struct Context::Impl {
     uint32_t n_past = 0;
     uint64_t epoch = 0;          // bumped by reset(); snapshots of older epochs are invalid
     int32_t tok1 = 0, tok2 = 0;  // previous two tokens (n-gram context)
-    uint32_t batch_size = 32;    // tokens per layer pass when several tokens are fed at once
+    uint32_t batch_size = 1024;  // most tokens per layer pass when several tokens are fed at once
 
     // All scratch buffers hold `cap` tokens, token-major: buf[b * stride + i].
     uint32_t cap = 0;
@@ -496,7 +496,23 @@ struct Context::Impl {
     std::vector<uint32_t> order;  // scratch for the top-k selection
     std::vector<Slot> slots;      // (expert, token, k) sorted by expert
     std::vector<uint32_t> slot_of;  // [cap][n_expert_used] -> slot index
-    std::vector<MatMatJob> jobs;
+    std::vector<const float*> xrows;  // [slot] -> the slot's input vector
+    std::vector<uint32_t> ecount;     // [n_expert + 1] slots per expert (counting sort)
+
+    // One product of a parallel region: Y[b * ys + r] = W[r] . x_b for nb input vectors. The
+    // vectors are X + b * xs or, when `rows` is set, rows[b]; `gather` is then where a
+    // contiguous copy (stride xs) may be put for kernels that need one.
+    struct Job {
+        Mat W;
+        const float* X = nullptr;
+        size_t xs = 0;
+        float* Y = nullptr;
+        size_t ys = 0;
+        uint32_t nb = 0;
+        const float* const* rows = nullptr;
+        float* gather = nullptr;
+    };
+    std::vector<Job> jobs;
 
     // Fixed-point activations (fast mode, single-token products)
     bool fast = false;
@@ -504,13 +520,40 @@ struct Context::Impl {
     uint32_t q_used = 0;
     std::vector<const QAct*> qptr;
 
+    // Matrix-unit (SME) products for batches: the inputs of a region are transposed once (XT)
+    bool sme = false;
+    std::vector<std::unique_ptr<XT>> xtpool;
+    uint32_t xt_used = 0;
+    struct In {  // how a job's input reaches its kernel
+        const QAct* q = nullptr;   // fixed-point copy (one vector)
+        const XT* t = nullptr;     // transposed copy (matrix unit)
+        const float* X = nullptr;  // float vectors
+    };
+    std::vector<In> jin;
+    struct Prep {  // an input copy to make before a region's products run
+        XT* x = nullptr;                     // transposed copy of X / rows, or
+        float* dst = nullptr;                // contiguous copy of rows[0 .. nb)
+        const float* X = nullptr;
+        size_t xs = 0;
+        const float* const* rows = nullptr;
+        uint32_t nb = 0;
+        size_t cols = 0;
+    };
+    std::vector<Prep> preps;
+    struct PrepTask {
+        uint32_t i, k0, k1;
+    };
+    std::vector<PrepTask> ptasks;
+
     // Parallel-region planning
     struct Task {
         uint32_t job, r0, r1;
+        uint32_t v0 = 0, v1 = 0;  // vector range (matrix-unit products)
     };
     std::vector<Task> tasks;
     uint32_t chunks_per_thread = 8;
     uint64_t min_chunk = 16u << 10, max_chunk = 256u << 10, serial_work = 48u << 10;
+    uint64_t min_cost = 1u << 20;  // smallest task of a matrix-unit region (see neon_cost)
 
     // PLE
     FBuf ple_emb, ple_key, ple_val, ple_keyn, ple_qn, ple_gv, ple_gvn, ple_y, ple_hist;
@@ -561,6 +604,8 @@ struct Context::Impl {
             ple_hist.resize(size_t(ple_slots) * HD);
         }
         qpool.resize(2 * KU + 16);
+        ecount.resize(E + 1);
+        sme = sme_available();
         register_hints();
         ensure(1);
         reset();
@@ -584,7 +629,7 @@ struct Context::Impl {
         xg.resize(b * KU * D); eg.resize(b * KU * F); eu.resize(b * KU * F); eh.resize(b * KU * F);
         ed.resize(b * KU * D);
         top.resize(b * KU); topw.resize(b * KU); slot_of.resize(b * KU);
-        slots.resize(b * KU);
+        slots.resize(b * KU); xrows.resize(b * KU);
         jobs.resize(2 * b * KU + 8);
         if (c.ple_layer >= 0) {
             ple_emb.resize(b * D); ple_key.resize(b * HD); ple_val.resize(b * D);
@@ -709,6 +754,7 @@ struct Context::Impl {
     struct LayerHints {
         int mixer = 0;   // first product of the sequence mixer   (after the attention-side hc read)
         int mix_out = 0; // its output projection                  (after the projections / state update)
+        int state = 0;   // the DeltaNet memories                  (after the DeltaNet projections)
         int hc_ffn = 0;  // hc read before the MoE                 (after the mixer's output projection)
         int route = 0;   // router + shared expert input           (after the MoE-side hc read)
         int next = 0;    // whatever the next layer starts with    (after the expert down projections)
@@ -735,6 +781,8 @@ struct Context::Impl {
             if (L.recurrent) {
                 h.mixer = add_hint({&L.qkv_gate, &L.beta_alpha});
                 h.mix_out = add_hint({&L.ssm_out});
+                const ThreadPool::Span sp{gdn[l].S.p, gdn[l].S.n * sizeof(float)};
+                h.state = tp.add_hint(&sp, 1);
             } else {
                 h.mixer = add_hint({&L.attn_q, &L.attn_k, &L.attn_v, &L.idx_q, &L.idx_k});
                 h.mix_out = add_hint({&L.attn_o});
@@ -763,42 +811,189 @@ struct Context::Impl {
         if (hints) tp.hint_next(id);
     }
 
+    // ---- batches on the matrix unit ------------------------------------------------------------
+    // Whether nb vectors against W are faster on the matrix unit than in the NEON batch kernel
+    // (measured crossovers; below them a 16-vector tile is too empty to pay for the row panel).
+    bool sme_wins(const Mat& W, uint32_t nb) const {
+        if (!sme) return false;
+        if (W.type == GType::Q6_K) return nb >= 12;
+        if (W.type == GType::F32 || W.rows < 512) return nb >= 32;
+        return nb >= 16;
+    }
+    // Relative cost of one row of W against nb vectors in the two batch kernels (unit: one
+    // multiply-add of the NEON kernel), fitted to their measured throughput.
+    static uint64_t neon_cost(const Mat& W, uint32_t nb) { return uint64_t(W.cols) * (5 + nb + nb / 4); }
+    static uint64_t sme_cost(const Mat& W, uint32_t nb) { return uint64_t(W.cols) * (10 + ((nb + 15) & ~15u) / 2); }
+    // Rows per task for a region that is one matrix on the matrix unit. Narrow batches use the
+    // kernel's 4-row-group tile layout, so their tasks are whole 64-row panels.
+    static uint32_t sme_unit(uint32_t nb) { return nb <= 32 ? 64 : 16; }
+    uint32_t sme_rows(const Mat& W, uint32_t nb, uint64_t target = 0) const {
+        const uint64_t cr = sme_cost(W, nb);
+        if (!target) target = std::max<uint64_t>(uint64_t(W.rows) * cr / (uint64_t(tp.size()) * chunks_per_thread), min_cost);
+        const uint32_t unit = sme_unit(nb);
+        const uint64_t r = std::max<uint64_t>(unit, target / cr / unit * unit);
+        return static_cast<uint32_t>(std::min<uint64_t>(r, (uint64_t(W.rows) + unit - 1) / unit * unit));
+    }
+
+    // Input copies for the next region: prep_reset(), any number of prep_xt() / prep_gather(),
+    // then prep_run() makes them all in one parallel region. Copies stay valid until the next
+    // prep_reset().
+    void prep_reset() {
+        preps.clear();
+        xt_used = 0;
+    }
+    const XT* prep_xt(const float* X, size_t xs, const float* const* rows, size_t cols, uint32_t nb) {
+        if (xt_used == xtpool.size()) xtpool.emplace_back(new XT);
+        XT* x = xtpool[xt_used++].get();
+        xt_begin(*x, cols, nb);
+        preps.push_back({x, nullptr, X, xs, rows, nb, cols});
+        return x;
+    }
+    void prep_gather(const float* const* rows, float* dst, size_t xs, size_t cols, uint32_t nb) {
+        preps.push_back({nullptr, dst, nullptr, xs, rows, nb, cols});
+    }
+    void prep_run() {
+        if (preps.empty()) return;
+        ptasks.clear();
+        const uint32_t per_task = 16u << 10;  // floats
+        for (uint32_t i = 0; i < preps.size(); i++) {
+            const Prep& p = preps[i];
+            // a transposed copy is cut by columns, a gathered one by vectors
+            const uint32_t n = p.x ? static_cast<uint32_t>(p.cols) : p.nb;
+            const uint32_t width = p.x ? std::max<uint32_t>(16, p.x->nbp) : static_cast<uint32_t>(p.cols);
+            const uint32_t per = p.x ? std::max<uint32_t>(16, (per_task / width) & ~3u) : std::max<uint32_t>(1, per_task / width);
+            for (uint32_t k0 = 0; k0 < n; k0 += per) ptasks.push_back({i, k0, std::min(n, k0 + per)});
+        }
+        auto run = [&](const PrepTask& t) {
+            const Prep& p = preps[t.i];
+            if (p.x) {
+                if (p.rows) xt_range_rows(p.rows, *p.x, t.k0, t.k1);
+                else xt_range(p.X, p.xs, *p.x, t.k0, t.k1);
+            } else {
+                for (uint32_t b = t.k0; b < t.k1; b++) std::memcpy(p.dst + size_t(b) * p.xs, p.rows[b], p.cols * sizeof(float));
+            }
+        };
+        if (ptasks.size() == 1 || tp.size() == 1) {
+            for (const PrepTask& t : ptasks) run(t);
+        } else {
+            tp.parallel_for(static_cast<uint32_t>(ptasks.size()), [&](uint32_t t, int) { run(ptasks[t]); });
+        }
+    }
+    // A transposed copy of one batch for a region with a single input, or null when the
+    // matrix unit does not pay for W.
+    const XT* xact(const Mat& W, const float* X, size_t xs, uint32_t nb) {
+        if (!sme_wins(W, nb)) return nullptr;
+        prep_reset();
+        const XT* x = prep_xt(X, xs, nullptr, W.cols, nb);
+        prep_run();
+        return x;
+    }
+
+    static bool same_input(const Job& a, const Job& b) {
+        if (a.W.cols != b.W.cols || a.nb != b.nb || a.rows != b.rows) return false;
+        return a.rows ? a.gather == b.gather : (a.X == b.X && a.xs == b.xs);
+    }
+
     // Runs the products of one parallel region: the rows of every job are cut into tasks of
-    // similar work. In fast mode single-token products go through the fixed-point kernels
-    // (an input shared between jobs is converted once). `hint` names what the caller's next
-    // region will read (see above).
-    void run_jobs(const MatMatJob* jb, int n, int hint = 0) {
+    // similar work. In fast mode single-token products go through the fixed-point kernels;
+    // wide batches go to the matrix unit. An input shared between jobs is converted once.
+    // `hint` names what the caller's next region will read (see above).
+    void run_jobs(const Job* jb, int n, int hint = 0) {
         if (n <= 0) return;
-        if (qptr.size() < size_t(n)) qptr.resize(n);
+        if (jin.size() < size_t(n)) jin.resize(n);
         bool q = fast;
-        for (int i = 0; q && i < n; i++) q = jb[i].nb == 1;
+        for (int i = 0; q && i < n; i++) q = jb[i].nb == 1 && !jb[i].rows;
         if (q) {
             q_begin();
             for (int i = 0; q && i < n; i++) {
                 const QAct* a = nullptr;
                 for (int j = 0; j < i && !a; j++)
-                    if (jb[j].X == jb[i].X && jb[j].W.cols == jb[i].W.cols) a = qptr[j];
+                    if (jb[j].X == jb[i].X && jb[j].W.cols == jb[i].W.cols) a = jin[j].q;
                 if (!a) a = qact(jb[i].X, jb[i].W.cols, 1);
                 if (!a) q = false;
-                qptr[i] = a;
+                jin[i] = In{a, nullptr, jb[i].X};
             }
         }
-        if (!q) std::fill(qptr.begin(), qptr.begin() + n, nullptr);
-        uint64_t total = 0;
-        for (int i = 0; i < n; i++) total += jb[i].W.nbytes() * std::max<uint32_t>(1, jb[i].nb);
-        auto run = [&](const Task& t) {
-            const MatMatJob& j = jb[t.job];
-            mm(j.W, qptr[t.job], j.X, j.xs, j.Y, j.ys, j.nb, t.r0, t.r1);
-        };
-        if (total <= serial_work || tp.size() == 1) {
-            for (int i = 0; i < n; i++) run(Task{uint32_t(i), 0, jb[i].W.rows});
-            return;
+        bool any_x = false;
+        if (!q) {
+            // float inputs: transposed for the matrix unit where that is faster, otherwise as
+            // they are (gathered first when given by pointer)
+            prep_reset();
+            for (int i = 0; i < n; i++) {
+                const Job& j = jb[i];
+                In in{nullptr, nullptr, j.X};
+                const int lo = std::max(0, i - 8);
+                if (sme_wins(j.W, j.nb)) {
+                    for (int p = i - 1; p >= lo && !in.t; p--)
+                        if (jin[p].t && same_input(jb[p], j)) in.t = jin[p].t;
+                    if (!in.t) in.t = prep_xt(j.X, j.xs, j.rows, j.W.cols, j.nb);
+                    any_x = true;
+                } else if (j.rows) {
+                    if (j.nb == 1) {
+                        in.X = j.rows[0];
+                    } else {
+                        bool have = false;
+                        for (int p = i - 1; p >= lo && !have; p--) have = !jin[p].t && jb[p].rows && same_input(jb[p], j);
+                        if (!have) prep_gather(j.rows, j.gather, j.xs, j.W.cols, j.nb);
+                        in.X = j.gather;
+                    }
+                }
+                jin[i] = in;
+            }
+            prep_run();
         }
-        const uint64_t chunk = chunk_work(total);
+        auto run = [&](const Task& t) {
+            const Job& j = jb[t.job];
+            const In& in = jin[t.job];
+            if (in.t) matmat_sme(j.W, *in.t, j.Y, j.ys, t.r0, t.r1, t.v0, t.v1);
+            else if (in.q) matvec_q(j.W, *in.q, j.Y, t.r0, t.r1);
+            else matmat(j.W, in.X, j.xs, j.Y, j.ys, j.nb, t.r0, t.r1);
+        };
         tasks.clear();
-        for (int i = 0; i < n; i++) {
-            const uint32_t rpt = rows_per_task(jb[i].W, jb[i].nb, chunk), rows = jb[i].W.rows;
-            for (uint32_t r0 = 0; r0 < rows; r0 += rpt) tasks.push_back({uint32_t(i), r0, std::min(rows, r0 + rpt)});
+        if (!any_x) {
+            uint64_t total = 0;
+            for (int i = 0; i < n; i++) total += jb[i].W.nbytes() * std::max<uint32_t>(1, jb[i].nb);
+            if (total <= serial_work || tp.size() == 1) {
+                for (int i = 0; i < n; i++) run(Task{uint32_t(i), 0, jb[i].W.rows});
+                return;
+            }
+            const uint64_t chunk = chunk_work(total);
+            for (int i = 0; i < n; i++) {
+                const uint32_t rpt = rows_per_task(jb[i].W, jb[i].nb, chunk), rows = jb[i].W.rows;
+                for (uint32_t r0 = 0; r0 < rows; r0 += rpt) tasks.push_back({uint32_t(i), r0, std::min(rows, r0 + rpt)});
+            }
+        } else {
+            // a region with matrix-unit products: tasks of similar estimated cost. Matrices
+            // with too few rows to fill their share of the tasks are also cut by vectors.
+            uint64_t total = 0;
+            for (int i = 0; i < n; i++)
+                total += uint64_t(jb[i].W.rows) * (jin[i].t ? sme_cost(jb[i].W, jb[i].nb) : neon_cost(jb[i].W, jb[i].nb));
+            const uint64_t target = std::max<uint64_t>(total / (uint64_t(tp.size()) * chunks_per_thread), min_cost);
+            for (int i = 0; i < n; i++) {
+                const Mat& W = jb[i].W;
+                const uint32_t rows = W.rows, nb = jb[i].nb;
+                if (!rows || !nb) continue;
+                if (!jin[i].t) {
+                    uint64_t r = std::max<uint64_t>(target / neon_cost(W, nb), nb > 8 ? 16 : 4);
+                    r = std::min<uint64_t>(r, std::max<uint32_t>(rows, 4)) & ~uint64_t(3);
+                    for (uint32_t r0 = 0; r0 < rows; r0 += uint32_t(r)) tasks.push_back({uint32_t(i), r0, std::min(rows, r0 + uint32_t(r))});
+                    continue;
+                }
+                const uint32_t rpt = sme_rows(W, nb, target), row_tasks = (rows + rpt - 1) / rpt;
+                const uint64_t want = uint64_t(rows) * sme_cost(W, nb) / target;
+                uint32_t vpt = nb;
+                if (row_tasks < want && nb >= 128) {
+                    const uint32_t parts = static_cast<uint32_t>(std::min<uint64_t>((want + row_tasks - 1) / row_tasks, nb / 64));
+                    vpt = ((nb + parts - 1) / parts + 63) & ~63u;
+                }
+                for (uint32_t v0 = 0; v0 < nb; v0 += vpt)
+                    for (uint32_t r0 = 0; r0 < rows; r0 += rpt)
+                        tasks.push_back({uint32_t(i), r0, std::min(rows, r0 + rpt), v0, std::min(nb, v0 + vpt)});
+            }
+            if (tasks.size() <= 1 || tp.size() == 1) {
+                for (const Task& t : tasks) run(t);
+                return;
+            }
         }
         then(hint);
         tp.parallel_for(static_cast<uint32_t>(tasks.size()), [&](uint32_t t, int) { run(tasks[t]); });
@@ -835,21 +1030,23 @@ struct Context::Impl {
             for (uint32_t s = 0; s < H; s++)
                 rmsnorm(normed.p + size_t(b) * HD + s * D, hc.p + size_t(b) * HD + s * D, w.norm.data() + s * D, D, c.norm_eps);
         });
-        MatMatJob jd{w.down, normed.p + size_t(b0) * HD, HD, hc_t.p + size_t(b0) * TW, TW, nb};
+        Job jd{w.down, normed.p + size_t(b0) * HD, HD, hc_t.p + size_t(b0) * TW, TW, nb};
         run_jobs(&jd, 1);
-        for (uint32_t b = b0; b < B; b++) {
+        each_token(b0, B, [&](uint32_t b) {
             float* u = hc_u.p + size_t(b) * R;
             const float* t = hc_t.p + size_t(b) * TW;
             for (uint32_t i = 0; i < R; i++) u[i] = t[i] * inv;
             silu_inplace(u, R);
-        }
-        const uint32_t rpt = chunk_rows(w.up, nb);
+        });
+        const XT* xu = xact(w.up, hc_u.p + size_t(b0) * R, R, nb);
+        const uint32_t rpt = xu ? sme_rows(w.up, nb) : chunk_rows(w.up, nb);
         const uint32_t nt = (w.up.rows + rpt - 1) / rpt;
         q_begin();
-        const QAct* qu = qact(hc_u.p + size_t(b0) * R, R, nb);
+        const QAct* qu = xu ? nullptr : qact(hc_u.p + size_t(b0) * R, R, nb);
         tp.parallel_for(nt, [&](uint32_t t, int) {
             const uint32_t r0 = t * rpt, r1 = std::min(w.up.rows, r0 + rpt);
-            mm(w.up, qu, hc_u.p + size_t(b0) * R, R, mixm.p + size_t(b0) * HD, HD, nb, r0, r1);
+            if (xu) matmat_sme(w.up, *xu, mixm.p + size_t(b0) * HD, HD, r0, r1);
+            else mm(w.up, qu, hc_u.p + size_t(b0) * R, R, mixm.p + size_t(b0) * HD, HD, nb, r0, r1);
             // gate = sigmoid(.), applied to the normalised streams, in the same pass
             for (uint32_t b = b0; b < B; b++) {
                 float* mm = mixm.p + size_t(b) * HD + r0;
@@ -953,18 +1150,24 @@ struct Context::Impl {
                 return st.hist.p + size_t((st.head + (CK - 1) - (lag - b)) % (CK - 1)) * conv_dim;
             };
             const float* cw = L.conv_w.data();
-            const uint32_t rpt = chunk_rows(L.qkv_gate, B);
+            const XT* xx = xact(L.qkv_gate, x, D, B);
+            const uint32_t rpt = xx ? sme_rows(L.qkv_gate, B) : chunk_rows(L.qkv_gate, B);
             const uint32_t nt = (L.qkv_gate.rows + rpt - 1) / rpt;
+            // (beta_alpha has few rows: on the matrix unit its vectors are cut into tasks)
+            const uint32_t bav = xx ? 256 : B, nba = (B + bav - 1) / bav;
             q_begin();
-            const QAct* qx = qact(x, D, B);
-            then(lhint[l].mix_out);
-            tp.parallel_for(nt + 1, [&](uint32_t t, int) {
-                if (t == nt) {
-                    mm(L.beta_alpha, qx, x, D, ba.p, 2 * VH, B, 0, L.beta_alpha.rows);
+            const QAct* qx = xx ? nullptr : qact(x, D, B);
+            then(lhint[l].state);
+            tp.parallel_for(nt + nba, [&](uint32_t t, int) {
+                if (t >= nt) {
+                    const uint32_t v0 = (t - nt) * bav;
+                    if (xx) matmat_sme(L.beta_alpha, *xx, ba.p, 2 * VH, 0, L.beta_alpha.rows, v0, std::min(B, v0 + bav));
+                    else mm(L.beta_alpha, qx, x, D, ba.p, 2 * VH, B, 0, L.beta_alpha.rows);
                     return;
                 }
                 const uint32_t r0 = t * rpt, r1 = std::min(L.qkv_gate.rows, r0 + rpt);
-                mm(L.qkv_gate, qx, x, D, raw, QZ, B, r0, r1);
+                if (xx) matmat_sme(L.qkv_gate, *xx, raw, QZ, r0, r1);
+                else mm(L.qkv_gate, qx, x, D, raw, QZ, B, r0, r1);
                 // causal depthwise conv over time + SiLU on the q|k|v channels
                 const uint32_t c1 = std::min(r1, conv_dim);
                 if (c1 > r0) {
@@ -1017,24 +1220,34 @@ struct Context::Impl {
                 const uint32_t kh = h % KH;  // value heads tile over the key heads
                 float* S = st.S.p + size_t(h) * hk * hk;
                 const float* gn = L.ssm_norm.data();
+                // key of token b scaled by its decay (an) and the decay itself
+                float mem_a[256], mem_b[256], an[256], delta[256];
+                float* mem = mem_a;
+                float* nxt = mem_b;
+                auto scaled_key = [&](uint32_t b) {
+                    const float* kk = co + size_t(b) * conv_dim + key_dim + kh * hk;
+                    const float decay = std::exp(L.ssm_a[h] * softplus1(ba.p[size_t(b) * 2 * VH + VH + h] + L.ssm_dt[h]));
+                    for (uint32_t i = 0; i < hk; i++) an[i] = kk[i] * decay;
+                    return decay;
+                };
+                // what the decayed memory currently returns for the first token's key
+                float decay = scaled_key(0);
+                gdn_read(S, hk, an, mem);
                 for (uint32_t b = 0; b < B; b++) {
                     const float* q = co + size_t(b) * conv_dim;
                     const float* qh = q + kh * hk;
                     const float* kk = q + key_dim + kh * hk;
                     const float* vh = q + 2 * key_dim + h * hk;
-                    const float* bap = ba.p + size_t(b) * 2 * VH;
-                    const float beta = sigmoid1(bap[h]);
-                    const float decay = std::exp(L.ssm_a[h] * softplus1(bap[VH + h] + L.ssm_dt[h]));
-                    // what the decayed memory currently returns for this key
-                    float mem[256];
-                    std::memset(mem, 0, hk * sizeof(float));
-                    for (uint32_t i = 0; i < hk; i++) vaxpy(mem, kk[i] * decay, S + size_t(i) * hk, hk);
-                    float delta[256];
+                    const float beta = sigmoid1(ba.p[size_t(b) * 2 * VH + h]);
                     for (uint32_t j = 0; j < hk; j++) delta[j] = (vh[j] - mem[j]) * beta;
-                    // delta-rule write, then read with the query
+                    // delta-rule write and read with the query; the same pass over the state
+                    // also answers the next token's key
                     float* o = gdn_o.p + size_t(b) * val_dim + h * hk;
-                    std::memset(o, 0, hk * sizeof(float));
-                    for (uint32_t i = 0; i < hk; i++) gdn_row_update(S + size_t(i) * hk, decay, kk[i], delta, qh[i], o, hk);
+                    const bool more = b + 1 < B;
+                    const float decay_next = more ? scaled_key(b + 1) : 0.0f;
+                    gdn_step(S, hk, decay, kk, delta, qh, o, more ? an : nullptr, nxt);
+                    std::swap(mem, nxt);
+                    decay = decay_next;
                     // gated RMS norm: norm, gain, then the sigmoid gate
                     const float sc = 1.0f / std::sqrt(vsumsq(o, hk) / static_cast<float>(hk) + c.norm_eps);
                     const float* z = raw + size_t(b) * QZ + conv_dim + h * hk;
@@ -1047,7 +1260,7 @@ struct Context::Impl {
             if (single) {
                 project_inject1(L.ssm_out, gdn_o.p, after_stage);
             } else {
-                MatMatJob j{L.ssm_out, gdn_o.p, val_dim, out.p, D, B};
+                Job j{L.ssm_out, gdn_o.p, val_dim, out.p, D, B};
                 run_jobs(&j, 1);
             }
         }
@@ -1100,7 +1313,7 @@ struct Context::Impl {
         const float* x = mixed.p;
         {
             Tm tm(prof.attn_proj);
-            MatMatJob jb[5] = {{L.attn_q, x, D, qg.p, QG, B},  {L.attn_k, x, D, kcur.p, KVW, B},
+            Job jb[5] = {{L.attn_q, x, D, qg.p, QG, B},  {L.attn_k, x, D, kcur.p, KVW, B},
                                {L.attn_v, x, D, vcur.p, KVW, B}, {L.idx_q, x, D, iq.p, IQ, B},
                                {L.idx_k, x, D, ik.p, idim, B}};
             run_jobs(jb, 5, lhint[l].mix_out);
@@ -1205,7 +1418,7 @@ struct Context::Impl {
             if (single) {
                 project_inject1(L.attn_o, oh.p, after_stage);
             } else {
-                MatMatJob j{L.attn_o, oh.p, NH * hd, out.p, D, B};
+                Job j{L.attn_o, oh.p, NH * hd, out.p, D, B};
                 run_jobs(&j, 1);
             }
         }
@@ -1217,34 +1430,52 @@ struct Context::Impl {
         const uint32_t n_slots = B * KU;
         {
             Tm tm(prof.moe_route);
-            MatMatJob jb[3] = {{L.router, x, D, rl.p, E, B}, {L.sh_gate, x, D, sg.p, Fs, B}, {L.sh_up, x, D, su.p, Fs, B}};
+            Job jb[3] = {{L.router, x, D, rl.p, E, B}, {L.sh_gate, x, D, sg.p, Fs, B}, {L.sh_up, x, D, su.p, Fs, B}};
             run_jobs(jb, 3);
             if (dbg) debug("router", static_cast<int>(&L - m.layers.data()), rl.p, E);
-            for (uint32_t b = 0; b < B; b++) {
+            auto pick = [&](uint32_t b, uint32_t* ord) {
                 const float* r = rl.p + size_t(b) * E;
-                for (uint32_t e = 0; e < E; e++) order[e] = e;
-                std::partial_sort(order.begin(), order.begin() + KU, order.end(),
+                for (uint32_t e = 0; e < E; e++) ord[e] = e;
+                std::partial_sort(ord, ord + KU, ord + E,
                                   [r](uint32_t a, uint32_t b2) { return r[a] > r[b2] || (r[a] == r[b2] && a < b2); });
                 // softmax over all experts followed by renormalising the top-k equals a softmax
                 // over the selected logits
                 float* w = topw.data() + size_t(b) * KU;
-                const float mx = r[order[0]];
+                const float mx = r[ord[0]];
                 float sum = 0;
                 for (uint32_t k = 0; k < KU; k++) {
-                    top[size_t(b) * KU + k] = order[k];
-                    w[k] = std::exp(r[order[k]] - mx);
+                    top[size_t(b) * KU + k] = ord[k];
+                    w[k] = std::exp(r[ord[k]] - mx);
                     sum += w[k];
                 }
                 for (uint32_t k = 0; k < KU; k++) w[k] /= sum;
-                for (uint32_t k = 0; k < KU; k++) slots[size_t(b) * KU + k] = {order[k], b, k};
+            };
+            if (B == 1 || E > 1024) {
+                for (uint32_t b = 0; b < B; b++) pick(b, order.data());
+            } else {
+                tp.parallel_for(B, [&](uint32_t b, int) {
+                    uint32_t ord[1024];
+                    pick(b, ord);
+                });
             }
             // tokens that share an expert are evaluated together: order the (token, expert)
-            // pairs by expert
-            if (B > 1)
-                std::sort(slots.begin(), slots.begin() + n_slots, [](const Slot& a, const Slot& b2) {
-                    return a.expert < b2.expert || (a.expert == b2.expert && a.b < b2.b);
-                });
-            for (uint32_t s = 0; s < n_slots; s++) slot_of[size_t(slots[s].b) * KU + slots[s].k] = s;
+            // pairs by expert, then token (a counting sort)
+            if (B == 1) {
+                for (uint32_t k = 0; k < KU; k++) {
+                    slots[k] = {top[k], 0, k};
+                    slot_of[k] = k;
+                }
+            } else {
+                std::fill(ecount.begin(), ecount.end(), 0u);
+                for (uint32_t i = 0; i < n_slots; i++) ecount[top[i] + 1]++;
+                for (uint32_t e = 0; e < E; e++) ecount[e + 1] += ecount[e];
+                for (uint32_t b = 0; b < B; b++)
+                    for (uint32_t k = 0; k < KU; k++) {
+                        const uint32_t e = top[size_t(b) * KU + k], s = ecount[e]++;
+                        slots[s] = {e, b, k};
+                        slot_of[size_t(b) * KU + k] = s;
+                    }
+            }
         }
         if (single && KU <= 16) {
             moe_experts1(L);
@@ -1252,36 +1483,43 @@ struct Context::Impl {
         }
         {
             Tm tm(prof.moe_exp);
+            // the tokens of an expert are its batch; their inputs are passed by pointer (the
+            // region gathers or transposes them as its kernel needs)
+            for (uint32_t s = 0; s < n_slots; s++) xrows[s] = x + size_t(slots[s].b) * D;
             int nj = 0;
             for (uint32_t s0 = 0; s0 < n_slots;) {
                 uint32_t s1 = s0 + 1;
                 while (s1 < n_slots && slots[s1].expert == slots[s0].expert) s1++;
                 const uint32_t cnt = s1 - s0, e = slots[s0].expert;
-                const float* xin;
-                if (cnt == 1) {
-                    xin = x + size_t(slots[s0].b) * D;
-                } else {
-                    for (uint32_t s = s0; s < s1; s++)
-                        std::memcpy(xg.p + size_t(s) * D, x + size_t(slots[s].b) * D, D * sizeof(float));
-                    xin = xg.p + size_t(s0) * D;
+                Job g{mat_from(*L.gate_exps, e), xrows[s0], D, eg.p + size_t(s0) * F, F, cnt};
+                if (cnt > 1) {
+                    g.gather = xg.p + size_t(s0) * D;
+                    g.X = g.gather;
+                    g.rows = xrows.data() + s0;
                 }
-                jobs[nj++] = {mat_from(*L.gate_exps, e), xin, D, eg.p + size_t(s0) * F, F, cnt};
-                jobs[nj++] = {mat_from(*L.up_exps, e), xin, D, eu.p + size_t(s0) * F, F, cnt};
+                Job u = g;
+                u.W = mat_from(*L.up_exps, e);
+                u.Y = eu.p + size_t(s0) * F;
+                jobs[nj++] = g;
+                jobs[nj++] = u;
                 s0 = s1;
             }
             run_jobs(jobs.data(), nj);
-            auto act = [&](uint32_t s) {
-                silu_inplace(eg.p + size_t(s) * F, F);
-                vmul(eh.p + size_t(s) * F, eg.p + size_t(s) * F, eu.p + size_t(s) * F, F);
+            // activations of the routed experts (one task per slot) and the shared expert (per token)
+            auto act = [&](uint32_t i) {
+                if (i < n_slots) {
+                    silu_inplace(eg.p + size_t(i) * F, F);
+                    vmul(eh.p + size_t(i) * F, eg.p + size_t(i) * F, eu.p + size_t(i) * F, F);
+                } else {
+                    const uint32_t b = i - n_slots;
+                    silu_inplace(sg.p + size_t(b) * Fs, Fs);
+                    vmul(sh_h.p + size_t(b) * Fs, sg.p + size_t(b) * Fs, su.p + size_t(b) * Fs, Fs);
+                }
             };
             if (B == 1) {
-                for (uint32_t s = 0; s < n_slots; s++) act(s);
+                for (uint32_t i = 0; i < n_slots + B; i++) act(i);
             } else {
-                tp.parallel_for(n_slots, [&](uint32_t s, int) { act(s); });
-            }
-            for (uint32_t b = 0; b < B; b++) {
-                silu_inplace(sg.p + size_t(b) * Fs, Fs);
-                vmul(sh_h.p + size_t(b) * Fs, sg.p + size_t(b) * Fs, su.p + size_t(b) * Fs, Fs);
+                tp.parallel_for(n_slots + B, [&](uint32_t i, int) { act(i); });
             }
         }
         {
@@ -1391,7 +1629,7 @@ struct Context::Impl {
             for (uint32_t h = 0; h < ple_heads; h++)
                 decode_row(m.ple_table, ple_rows[size_t(b) * ple_heads + h], ple_emb.p + size_t(b) * D + size_t(h) * rd);
         });
-        MatMatJob jb[2] = {{L.ple_key, ple_emb.p, D, ple_key.p, HD, B}, {L.ple_value, ple_emb.p, D, ple_val.p, D, B}};
+        Job jb[2] = {{L.ple_key, ple_emb.p, D, ple_key.p, HD, B}, {L.ple_value, ple_emb.p, D, ple_val.p, D, B}};
         run_jobs(jb, 2, after_stage);
         const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(D));
         const float* cw = L.ple_conv_w.data();
@@ -1486,7 +1724,7 @@ struct Context::Impl {
             hc_mix(m.out_hc, b0, B, hint_out_down, hint_out_up);
             if (dbg) debug("result_norm", -1, mixed.p + size_t(b0) * D, D);
             Tm tm(prof.head);
-            MatMatJob j{m.output, mixed.p + size_t(b0) * D, D, logits, c.n_vocab, n_logits};
+            Job j{m.output, mixed.p + size_t(b0) * D, D, logits, c.n_vocab, n_logits};
             run_jobs(&j, 1, hint_first);  // the caller samples next, then feeds the first layer
         }
         if (B >= 2) tok2 = toks[B - 2];
@@ -1503,9 +1741,10 @@ void Context::reset() { impl_->reset(); }
 uint32_t Context::n_past() const { return impl_->n_past; }
 void Context::eval(int32_t token, float* logits) { impl_->forward(&token, 1, logits, logits ? 1 : 0); }
 void Context::eval(const int32_t* tokens, size_t n, float* logits) {
+    // passes of at most batch_size tokens, of equal size: wide batches are the efficient ones
     const size_t bs = std::max<uint32_t>(1, impl_->batch_size);
-    for (size_t i = 0; i < n;) {
-        const uint32_t B = static_cast<uint32_t>(std::min(bs, n - i));
+    for (size_t i = 0, left = (n + bs - 1) / bs; i < n; left--) {
+        const uint32_t B = static_cast<uint32_t>((n - i + left - 1) / left);
         const bool last = i + B == n;
         impl_->forward(tokens + i, B, last ? logits : nullptr, last && logits ? 1 : 0);
         i += B;

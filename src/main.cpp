@@ -67,7 +67,7 @@ void usage() {
         "      --exact             float32 arithmetic in every kernel (default: 24-bit fixed-point\n"
         "                          activations in the generation kernels: ~20% faster, and the\n"
         "                          results agree with --exact to float32 round-off)\n"
-        "      --batch N           tokens per pass when reading a prompt (default 32)\n"
+        "      --batch N           most tokens per pass when reading a prompt (default 1024)\n"
         "prompting:\n"
         "  -p, --prompt TEXT       one-shot user message\n"
         "  -f, --file PATH         read the one-shot message from a file\n"

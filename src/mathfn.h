@@ -82,20 +82,106 @@ static inline void stream_mean(float* out, const float* m, size_t n, size_t stri
     }
 }
 
-// row = row * decay + k * delta;  out += q * row      (one row of a Gated DeltaNet state)
-static inline void gdn_row_update(float* row, float decay, float k, const float* delta, float q, float* out,
-                                  size_t n) {
-    const float32x4_t vd = vdupq_n_f32(decay), vk = vdupq_n_f32(k), vq = vdupq_n_f32(q);
-    size_t i = 0;
-    for (; i + 4 <= n; i += 4) {
-        float32x4_t r = vfmaq_f32(vmulq_f32(vld1q_f32(row + i), vd), vk, vld1q_f32(delta + i));
-        vst1q_f32(row + i, r);
-        vst1q_f32(out + i, vfmaq_f32(vld1q_f32(out + i), vq, r));
+// ---- Gated DeltaNet state (S: n rows of n floats; row i belongs to key element i) -----------
+// For every output element the operations and their order are those of a plain row-by-row loop.
+
+// mem = sum_i a[i] * S[i]. Row by row: this is the first touch of a state that is usually not
+// in the cache, and a sequential pass is what the prefetchers follow best.
+static inline void gdn_read(const float* S, size_t n, const float* a, float* mem) {
+    for (size_t j = 0; j < n; j++) mem[j] = 0.0f;
+    for (size_t i = 0; i < n; i++) {
+        const float32x4_t va = vdupq_n_f32(a[i]);
+        const float* s = S + i * n;
+        size_t j = 0;
+        for (; j + 4 <= n; j += 4) vst1q_f32(mem + j, vfmaq_f32(vld1q_f32(mem + j), vld1q_f32(s + j), va));
+        for (; j < n; j++) mem[j] += a[i] * s[j];
     }
-    for (; i < n; i++) {
-        float r = row[i] * decay + k * delta[i];
-        row[i] = r;
-        out[i] += q * r;
+}
+
+// The delta-rule write and the read with the query, in one pass:
+//   S[i] = S[i] * decay + k[i] * delta;   out = sum_i q[i] * S[i]
+// and, when `an` is given, what the next step will find for its key: nxt = sum_i an[i] * S[i]
+// (gdn_read of the updated state). S is walked in blocks of 16 columns so that the sums stay
+// in registers; it is in the cache by now.
+static inline void gdn_step(float* S, size_t n, float decay, const float* k, const float* delta, const float* q,
+                            float* out, const float* an, float* nxt) {
+    const float32x4_t vd = vdupq_n_f32(decay);
+    size_t j = 0;
+    for (; j + 16 <= n; j += 16) {
+        const float32x4_t d0 = vld1q_f32(delta + j), d1 = vld1q_f32(delta + j + 4), d2 = vld1q_f32(delta + j + 8),
+                          d3 = vld1q_f32(delta + j + 12);
+        float32x4_t o0 = vdupq_n_f32(0), o1 = o0, o2 = o0, o3 = o0;
+        float* s = S + j;
+        if (an) {
+            float32x4_t m0 = o0, m1 = o0, m2 = o0, m3 = o0;
+            for (size_t i = 0; i < n; i++, s += n) {
+                const float32x4_t vk = vld1q_dup_f32(k + i), vq = vld1q_dup_f32(q + i), va = vld1q_dup_f32(an + i);
+                const float32x4_t r0 = vfmaq_f32(vmulq_f32(vld1q_f32(s), vd), vk, d0);
+                const float32x4_t r1 = vfmaq_f32(vmulq_f32(vld1q_f32(s + 4), vd), vk, d1);
+                const float32x4_t r2 = vfmaq_f32(vmulq_f32(vld1q_f32(s + 8), vd), vk, d2);
+                const float32x4_t r3 = vfmaq_f32(vmulq_f32(vld1q_f32(s + 12), vd), vk, d3);
+                vst1q_f32(s, r0);
+                vst1q_f32(s + 4, r1);
+                vst1q_f32(s + 8, r2);
+                vst1q_f32(s + 12, r3);
+                o0 = vfmaq_f32(o0, vq, r0);
+                o1 = vfmaq_f32(o1, vq, r1);
+                o2 = vfmaq_f32(o2, vq, r2);
+                o3 = vfmaq_f32(o3, vq, r3);
+                m0 = vfmaq_f32(m0, r0, va);
+                m1 = vfmaq_f32(m1, r1, va);
+                m2 = vfmaq_f32(m2, r2, va);
+                m3 = vfmaq_f32(m3, r3, va);
+            }
+            vst1q_f32(nxt + j, m0);
+            vst1q_f32(nxt + j + 4, m1);
+            vst1q_f32(nxt + j + 8, m2);
+            vst1q_f32(nxt + j + 12, m3);
+        } else {
+            for (size_t i = 0; i < n; i++, s += n) {
+                const float32x4_t vk = vld1q_dup_f32(k + i), vq = vld1q_dup_f32(q + i);
+                const float32x4_t r0 = vfmaq_f32(vmulq_f32(vld1q_f32(s), vd), vk, d0);
+                const float32x4_t r1 = vfmaq_f32(vmulq_f32(vld1q_f32(s + 4), vd), vk, d1);
+                const float32x4_t r2 = vfmaq_f32(vmulq_f32(vld1q_f32(s + 8), vd), vk, d2);
+                const float32x4_t r3 = vfmaq_f32(vmulq_f32(vld1q_f32(s + 12), vd), vk, d3);
+                vst1q_f32(s, r0);
+                vst1q_f32(s + 4, r1);
+                vst1q_f32(s + 8, r2);
+                vst1q_f32(s + 12, r3);
+                o0 = vfmaq_f32(o0, vq, r0);
+                o1 = vfmaq_f32(o1, vq, r1);
+                o2 = vfmaq_f32(o2, vq, r2);
+                o3 = vfmaq_f32(o3, vq, r3);
+            }
+        }
+        vst1q_f32(out + j, o0);
+        vst1q_f32(out + j + 4, o1);
+        vst1q_f32(out + j + 8, o2);
+        vst1q_f32(out + j + 12, o3);
+    }
+    for (; j + 4 <= n; j += 4) {
+        const float32x4_t d0 = vld1q_f32(delta + j);
+        float32x4_t o0 = vdupq_n_f32(0), m0 = o0;
+        float* s = S + j;
+        for (size_t i = 0; i < n; i++, s += n) {
+            const float32x4_t r0 = vfmaq_f32(vmulq_f32(vld1q_f32(s), vd), vld1q_dup_f32(k + i), d0);
+            vst1q_f32(s, r0);
+            o0 = vfmaq_f32(o0, vld1q_dup_f32(q + i), r0);
+            if (an) m0 = vfmaq_f32(m0, r0, vld1q_dup_f32(an + i));
+        }
+        vst1q_f32(out + j, o0);
+        if (an) vst1q_f32(nxt + j, m0);
+    }
+    for (; j < n; j++) {
+        float o = 0, m = 0;
+        for (size_t i = 0; i < n; i++) {
+            const float r = S[i * n + j] * decay + k[i] * delta[j];
+            S[i * n + j] = r;
+            o += q[i] * r;
+            if (an) m += an[i] * r;
+        }
+        out[j] = o;
+        if (an) nxt[j] = m;
     }
 }
 

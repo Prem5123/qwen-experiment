@@ -103,8 +103,9 @@ public:
     // Feed one token. If `logits` is non-null it receives n_vocab logits for the next token.
     void eval(int32_t token, float* logits);
     // Feed several tokens; only the last one produces logits (if `logits` is non-null).
-    // The tokens are processed batch_size() at a time per pass over the layers, which is
-    // several times faster than feeding them one by one (results agree up to float rounding).
+    // The tokens are processed in equal passes of at most batch_size() over the layers, which
+    // is several times faster than feeding them one by one (results agree up to float
+    // rounding); wide passes run their products on the matrix unit (SME) where available.
     void eval(const int32_t* tokens, size_t n, float* logits);
     // Same, but writes the logits of every position: logits[i * n_vocab ...] for token i.
     void eval_all(const int32_t* tokens, size_t n, float* logits);

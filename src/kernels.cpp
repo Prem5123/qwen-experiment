@@ -1370,6 +1370,12 @@ void decode_cols(const Mat& W, uint32_t r, uint32_t k0, uint32_t n, float* out) 
     }
 }
 
+}  // namespace
+
+void decode_row_range(const Mat& W, uint32_t r, uint32_t k0, uint32_t n, float* out) { decode_cols(W, r, k0, n, out); }
+
+namespace {
+
 // res[v] lane i = sum_k w[i][k] * x[v][k] over k in [0, n). 4 rows x V vectors; KU independent
 // accumulator sets so that every configuration keeps >= 12 FMA chains in flight.
 template <int V, int KU>

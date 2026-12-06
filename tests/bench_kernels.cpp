@@ -220,6 +220,139 @@ void bench_q(const GGUFFile& gf, const std::vector<int>& thread_counts, Buffers&
     }
 }
 
+// ---- SME batched products (matmat_sme_multi vs matmat_multi) -----------------------------------------
+// GMAC/s (rows x cols x nb per second, real nb) through the thread pool; layer tensors rotate.
+// Experts: each call is one layer's 8 experts (distinct expert matrices and inputs), nb tokens
+// each, as in a prefill pass.
+void bench_sme(const GGUFFile& gf, const std::vector<int>& thread_counts, const std::string& filter) {
+    struct Class {
+        std::string name;
+        std::vector<std::vector<Mat>> calls;  // each call: several jobs (one per matrix)
+        std::vector<uint32_t> nbs;
+    };
+    const std::vector<uint32_t> dense_nb = {16, 32, 64, 128, 256, 512};
+    const std::vector<uint32_t> exp_nb = {1, 2, 4, 8, 12, 16, 24, 32, 64};
+    std::vector<Class> classes;
+    auto layers = [&](const char* suffix, size_t max_n) {
+        std::vector<std::vector<Mat>> c;
+        for (const Tensor* t : all_layers(gf, suffix)) {
+            if (c.size() >= max_n) break;
+            c.push_back({mat_from(*t)});
+        }
+        return c;
+    };
+    classes.push_back({"attn_qkv_gate Q8_0 12288x2048", layers("attn_qkv_gate.weight", 8), dense_nb});
+    classes.push_back({"attn_q Q8_0 8192x2048", layers("attn_q.weight", 8), dense_nb});
+    classes.push_back({"ssm_out Q8_0 2048x4096", layers("ssm_out.weight", 8), dense_nb});
+    classes.push_back({"shexp gate Q8_0 512x2048", layers("ffn_gate_shexp.weight", 30), dense_nb});
+    classes.push_back({"shexp down Q8_0 2048x512", layers("ffn_down_shexp.weight", 30), dense_nb});
+    classes.push_back({"hc down_inject Q8_0 260x8192", layers("hc_attn_down_inject.weight", 30), dense_nb});
+    classes.push_back({"hc up Q8_0 8192x256", layers("hc_attn_up.weight", 30), dense_nb});
+    classes.push_back({"router F32 256x2048", layers("ffn_gate_inp.weight", 30), dense_nb});
+    classes.push_back({"ple_key BF16 8192x2048", layers("ple_key.weight", 1), dense_nb});
+    for (const char* k : {"ffn_gate_exps.weight", "ffn_down_exps.weight"}) {
+        Class c{std::string(k[4] == 'g' ? "experts gate Q6_K 512x2048" : "experts down Q6_K 2048x512") + " (8/call)", {}, exp_nb};
+        std::mt19937 rng(5);
+        for (const Tensor* t : all_layers(gf, k)) {
+            if (t->type != GType::Q6_K || c.calls.size() >= 8) continue;
+            std::vector<Mat> call;
+            for (int e = 0; e < 8; ++e) call.push_back(mat_from(*t, rng() % t->dim[2]));
+            c.calls.push_back(call);
+        }
+        classes.push_back(c);
+    }
+    std::printf("\nmatmat_sme_multi vs matmat_multi, GMAC/s (best of 3); SME %s\n", sme_available() ? "on" : "OFF");
+    for (const Class& c : classes) {
+        if (!filter.empty() && c.name.find(filter) == std::string::npos) continue;
+        if (c.calls.empty()) continue;
+        const uint32_t K = c.calls[0][0].cols;
+        size_t max_jobs = 0, max_rows = 0;
+        uint64_t elems_per_round = 0;  // rows x cols summed over the round
+        for (const auto& call : c.calls) {
+            max_jobs = std::max(max_jobs, call.size());
+            for (const Mat& W : call) {
+                max_rows = std::max<size_t>(max_rows, W.rows);
+                elems_per_round += uint64_t(W.rows) * W.cols;
+            }
+        }
+        // Touch all weights once.
+        {
+            ThreadPool tp(16);
+            std::vector<float> x(K, 1.0f), y(max_rows);
+            for (const auto& call : c.calls)
+                for (const Mat& W : call) matvec_mt(tp, W, x.data(), y.data());
+        }
+        std::printf("%-40s %4s", c.name.c_str(), "nb");
+        for (int nt : thread_counts) std::printf("   %2dT neon   sme ", nt);
+        std::printf("\n");
+        for (uint32_t nb : c.nbs) {
+            // One input (and XT) per job slot.
+            std::vector<std::vector<float>> X(max_jobs, std::vector<float>(size_t(nb) * K));
+            std::vector<XT> xt(max_jobs);
+            std::mt19937 rng(nb);
+            std::normal_distribution<float> nd;
+            for (size_t j = 0; j < max_jobs; ++j) {
+                for (auto& v : X[j]) v = nd(rng);
+                xt_begin(xt[j], K, nb);
+                xt_range(X[j].data(), K, xt[j], 0, K);
+            }
+            std::vector<std::vector<float>> Y(max_jobs, std::vector<float>(size_t(nb) * max_rows));
+            std::printf("%-40s %4u", "", nb);
+            for (int nt : thread_counts) {
+                ThreadPool tp(nt);
+                for (int path = 0; path < 2; ++path) {
+                    std::vector<MatMatJob> mj;
+                    std::vector<MatMatSmeJob> sj;
+                    auto round = [&] {
+                        for (const auto& call : c.calls) {
+                            if (path == 0) {
+                                mj.clear();
+                                for (size_t j = 0; j < call.size(); ++j)
+                                    mj.push_back({call[j], X[j].data(), K, Y[j].data(), call[j].rows, nb});
+                                matmat_multi(tp, mj.data(), int(mj.size()));
+                            } else {
+                                sj.clear();
+                                for (size_t j = 0; j < call.size(); ++j) sj.push_back({call[j], &xt[j], Y[j].data(), call[j].rows});
+                                matmat_sme_multi(tp, sj.data(), int(sj.size()));
+                            }
+                        }
+                    };
+                    round();
+                    double best = 0;
+                    for (int trial = 0; trial < 3; ++trial) {
+                        int rounds = 0;
+                        const double t0 = now_sec();
+                        double t = t0;
+                        do {
+                            round();
+                            ++rounds;
+                            t = now_sec();
+                        } while (t - t0 < 0.04);
+                        best = std::max(best, double(rounds) * elems_per_round * nb / (t - t0) / 1e9);
+                    }
+                    std::printf(" %6.0f", best);
+                }
+                std::printf("    ");
+            }
+            std::printf("\n");
+        }
+    }
+    // Transposition cost (one thread).
+    for (uint32_t nb : {64u, 256u}) {
+        const uint32_t K = 2048;
+        std::vector<float> X(size_t(nb) * K, 1.0f);
+        XT x;
+        xt_begin(x, K, nb);
+        double best = 1e9;
+        for (int t = 0; t < 5; ++t) {
+            const double t0 = now_sec();
+            xt_range(X.data(), K, x, 0, K);
+            best = std::min(best, now_sec() - t0);
+        }
+        std::printf("xt_range K=%u nb=%u: %.1f us (one thread)\n", K, nb, best * 1e6);
+    }
+}
+
 // ---- batched products (matmat_multi) ------------------------------------------------------------------
 // Time per call for nb = 1, 2, 4, ..., 64 vectors, reported as time per vector relative to nb = 1
 // (lower is better; 1/nb would mean the extra vectors are free) plus the absolute nb = 1 time.
@@ -348,7 +481,7 @@ int main(int argc, char** argv) {
             if (*p == ',') ++p;
         }
     }
-    const std::string groups = argc > 3 ? argv[3] : "mv,ov,q,mm";
+    const std::string groups = argc > 3 ? argv[3] : "mv,ov,q,mm,sme";
     const std::string filter = argc > 4 ? argv[4] : "";
     auto want = [&](const char* g) { return groups.find(g) != std::string::npos; };
     std::string err;
@@ -358,6 +491,7 @@ int main(int argc, char** argv) {
     Buffers buf;
     if (want("q")) bench_q(*gf, thread_counts, buf);
     if (want("mm")) bench_mm(*gf, thread_counts, filter);
+    if (want("sme")) bench_sme(*gf, thread_counts, filter);
     if (!want("mv") && !want("ov")) return 0;
     std::vector<Case> cases;
     auto need = [&](const char* name) {

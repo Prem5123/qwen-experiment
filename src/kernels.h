@@ -39,6 +39,10 @@ void matvec(const Mat& W, const float* x, float* y, uint32_t r0, uint32_t r1);
 // Dequantize one row into out[0 .. cols).
 void decode_row(const Mat& W, uint32_t r, float* out);
 
+// Dequantize columns [k0, k0 + n) of row r into out[0 .. n). k0 and n must be multiples of the
+// type's block size (n may end at W.cols). Same values as decode_row.
+void decode_row_range(const Mat& W, uint32_t r, uint32_t k0, uint32_t n, float* out);
+
 // One matrix-vector product to be executed as part of a batch.
 struct MatVecJob {
     Mat W;
@@ -72,6 +76,48 @@ struct MatMatJob {
 
 // Runs all jobs in one parallel region (rows of every job are chunked across threads).
 void matmat_multi(ThreadPool& tp, const MatMatJob* jobs, int n_jobs);
+
+// ---- batched products on the SME outer-product unit (src/kernels_sme.cpp) ----------------
+// Same semantics as matmat (Y[b * ys + r] = sum_c W[r][c] * X[b * xs + c]) for any weight type
+// matmat accepts; float32 products accumulated by FMOPA in K-chunks of 32..128 columns, the
+// chunk partials summed in double, so the error is at float32 round-off level. Results are
+// deterministic and independent of how rows are split across calls or threads (any r0/r1;
+// multiples of 16 are most efficient, since every call works on 16-row groups from r0).
+//
+// The activations are first transposed into an XT (shared by all matrices with the same input):
+//   xt_begin(x, n_cols, nb);                      one thread
+//   xt_range(X, xs, x, k0, k1);                   columns [k0, k1) of all nb vectors; any k0/k1;
+//                                                 disjoint ranges may run concurrently
+//   matmat_sme(W, x, Y, ys, r0, r1);              any number of concurrent calls on disjoint rows
+// Without SME (sme_available() false) XT keeps a plain copy of X and matmat_sme runs matmat on
+// it, so callers need no separate path. Scratch is per thread and only grows; no allocation in
+// steady state.
+bool sme_available();  // compiled with SME2 and the CPU has it (512-bit streaming vectors)
+
+struct XT {
+    size_t n = 0;       // columns (W.cols)
+    uint32_t nb = 0;    // vectors
+    uint32_t nbp = 0;   // row stride of t: nb rounded up to 16 (SME layout) or n (copy layout)
+    bool sme = false;   // layout: t[k * nbp + b] (zero-padded) if true, else t[b * n + k]
+    FBuf t;             // capacity grows as needed
+};
+void xt_begin(XT& out, size_t n_cols, uint32_t nb);
+void xt_range(const float* X, size_t xs, XT& out, size_t k0, size_t k1);
+// Same, with the nb vectors given by pointer (rows[b] is vector b): no gathered copy is needed.
+void xt_range_rows(const float* const* rows, XT& out, size_t k0, size_t k1);
+void matmat_sme(const Mat& W, const XT& x, float* Y, size_t ys, uint32_t r0, uint32_t r1);
+// Same for vectors [v0, v1) only (v0 a multiple of 16; v1 is clamped to nb). Lets a planner
+// split matrices with few rows across vectors too; results are identical to the full call.
+void matmat_sme(const Mat& W, const XT& x, float* Y, size_t ys, uint32_t r0, uint32_t r1, uint32_t v0, uint32_t v1);
+
+struct MatMatSmeJob {
+    Mat W;
+    const XT* x = nullptr;
+    float* Y = nullptr;
+    size_t ys = 0;
+};
+// All jobs in one parallel region, rows split into 16-row-aligned, work-balanced tasks.
+void matmat_sme_multi(ThreadPool& tp, const MatMatSmeJob* jobs, int n_jobs);
 
 // ---- fixed-point activations (integer kernels) ------------------------------------------
 // A fixed-point copy of an activation vector, per 32-element sub-block k:

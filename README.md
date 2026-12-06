@@ -1,10 +1,9 @@
 # q4 — a from-scratch inference engine for Qwen4-35B-A3B on Apple Silicon
 
 `q4` runs the Qwen4-35B-A3B language model locally on a Mac. It is a self-contained C++20 program
-(about 7,000 lines plus tests, no dependencies beyond the C++ standard library and macOS system
-headers): its
-own GGUF reader, tokenizer and chat template, quantized kernels, thread pool, sampler and CLI. No
-existing inference engine or BLAS is linked into it.
+(about 8,000 lines plus tests, no dependencies beyond the C++ standard library and macOS system
+headers): its own GGUF reader, tokenizer and chat template, quantized kernels, thread pool,
+sampler and CLI. No existing inference engine or BLAS is linked into it.
 
 The two design goals were, in this order:
 
@@ -36,6 +35,7 @@ Useful options (`./build/q4 --help` lists all of them):
 | `--hide-thinking` | print only the answer |
 | `--exact` | float32 arithmetic in every kernel instead of the 24-bit fixed-point activations (same results to round-off, about 20 % slower) |
 | `-t N` | threads (default: all performance cores but two) |
+| `--batch N` | most tokens per pass when reading a prompt (default 1024) |
 | `--profile` | per-component time breakdown |
 
 In the chat, `/reset` clears the conversation, `/effort LEVEL` changes the reasoning effort,
@@ -53,9 +53,10 @@ otherwise idle.
 
 | | q4 (CPU) | llama.cpp b13024 (Metal GPU) |
 |---|---|---|
-| generation | 54–57 tokens/s | 53 tokens/s (57–60 with its speculative decoding) |
-| generation with `--exact` | 44–46 tokens/s | – |
-| prompt reading | 115–140 tokens/s | 237–393 tokens/s |
+| generation | 56–57 tokens/s | 53 tokens/s (57–60 with its speculative decoding) |
+| generation with `--exact` | 45–46 tokens/s | – |
+| prompt reading, 75-token prompt | 200 tokens/s | 237–393 tokens/s |
+| prompt reading, 1,300-token prompt | 250–265 tokens/s | (range over prompt lengths) |
 
 For reference, llama.cpp's CPU backend on this machine generates 37 tokens/s and reads prompts
 at 65 tokens/s.
@@ -112,10 +113,14 @@ indexer's block choice are discrete, so tiny numerical differences can flip a ne
 * **Serial work is folded into the parallel sections** where the data already is: normalising and
   converting the residual streams, gating and averaging them, the experts' activation function
   and the write-back into the streams all run on the cores that just produced their inputs.
-* **Prompt reading is a matrix-multiply problem**: tokens are processed in batches, with tokens
-  that routed to the same expert evaluated together. This path currently uses float32 NEON
-  kernels and is the engine's weak spot (see the table); a kernel for the chip's matrix extension
-  (SME), which measures 2–3× faster on these products, is being integrated.
+* **Prompt reading is a matrix-multiply problem**: the prompt is processed in passes of up to
+  1,024 tokens, with the tokens that routed to the same expert evaluated together. Wide
+  products run on the chip's matrix unit (SME2, `src/kernels_sme.cpp`): weight rows are decoded
+  and transposed into 64-row panels with NEON, a streaming-mode loop accumulates 16×16 outer
+  products (FMOPA) into the four ZA tiles, and the partial sums of every 128 columns are combined
+  in double precision, which keeps the error at float32 round-off. This is about 2.4× the
+  throughput of the NEON batch kernel (1.2 against 0.5 trillion multiply-adds per second); narrow
+  batches, where a 16-vector tile would be mostly empty, stay on NEON.
 * **Exact state handling**: the DeltaNet memories, convolution histories, attention caches and
   indexer blocks can be snapshotted and restored, which is how the chat rewinds when the template
   re-renders an earlier turn.
@@ -127,6 +132,7 @@ indexer's block choice are discrete, so tiny numerical differences can flip a ne
 | `src/gguf.*` | GGUF reader (memory-mapped, split files) |
 | `src/tokenizer.*` | byte-level BPE tokenizer, chat template, streaming response parser (reasoning / answer / tool calls) |
 | `src/kernels.*` | quantized matrix products (Q8_0, Q6_K and the other GGUF block types), fixed-point activation kernels, vector helpers |
+| `src/kernels_sme.cpp` | batched products on the SME matrix unit (prompt reading) |
 | `src/threadpool.*` | the fork/join pool described above |
 | `src/model.*` | weights binding and the forward pass (single-token and batched), state snapshots |
 | `src/sampler.*` | penalties, temperature, top-k / top-p / min-p |
@@ -154,7 +160,7 @@ same GGUF files, configured for float32 attention (`tools/oracle/README.md`, §5
 | Python source | 151 | 3e-13 | 1e-4 | 151 / 151 |
 
 The same figures hold for the float32 kernels, the fixed-point kernels and batched prompt
-reading. On a 4,407-token text the default kernels agree to |Δlogit| ≤ 0.004 over the first
+reading (NEON and SME). On a 4,407-token text the default kernels agree to |Δlogit| ≤ 0.004 over the first
 2,000 tokens; beyond 2,048 tokens the reference implementation's own half-precision
 block selection on the GPU becomes the larger error, and the comparison is limited by it.
 
@@ -179,4 +185,5 @@ Two findings from this work are worth knowing if you compare engines for this mo
 * An HTTP server.
 
 The engine is tuned for, and has only been run on, Apple Silicon with the M5 generation's
-instruction set (`-mcpu=native`).
+instruction set (`-mcpu=native`). The SME path is selected at run time when the CPU reports
+SME2 with 512-bit streaming vectors; otherwise prompt reading uses the NEON batch kernel.
