@@ -1040,24 +1040,14 @@ struct Context::Impl {
             for (uint32_t i = 0; i < R; i++) u[i] = t[i] * inv;
             silu_inplace(u, R);
         });
-        const XT* xu = xact(w.up, hc_u.p + size_t(b0) * R, R, nb);
-        const uint32_t rpt = xu ? sme_rows(w.up, nb) : chunk_rows(w.up, nb);
-        const uint32_t nt = (w.up.rows + rpt - 1) / rpt;
-        q_begin();
-        const QAct* qu = xu ? nullptr : qact(hc_u.p + size_t(b0) * R, R, nb);
-        tp.parallel_for(nt, [&](uint32_t t, int) {
-            const uint32_t r0 = t * rpt, r1 = std::min(w.up.rows, r0 + rpt);
-            if (xu) matmat_sme(w.up, *xu, mixm.p + size_t(b0) * HD, HD, r0, r1);
-            else mm(w.up, qu, hc_u.p + size_t(b0) * R, R, mixm.p + size_t(b0) * HD, HD, nb, r0, r1);
-            // gate = sigmoid(.), applied to the normalised streams, in the same pass
-            for (uint32_t b = b0; b < B; b++) {
-                float* mm = mixm.p + size_t(b) * HD + r0;
-                sigmoid_inplace(mm, r1 - r0);
-                vmul(mm, mm, normed.p + size_t(b) * HD + r0, r1 - r0);
-            }
-        });
+        Job ju{w.up, hc_u.p + size_t(b0) * R, R, mixm.p + size_t(b0) * HD, HD, nb};
+        run_jobs(&ju, 1);
         each_token(b0, B, [&](uint32_t b) {
-            stream_mean(mixed.p + size_t(b) * D, mixm.p + size_t(b) * HD, D, D, H, inv);
+            // gate = sigmoid(.), applied to the normalised streams, then the mean over streams
+            float* mx = mixm.p + size_t(b) * HD;
+            sigmoid_inplace(mx, HD);
+            vmul(mx, mx, normed.p + size_t(b) * HD, HD);
+            stream_mean(mixed.p + size_t(b) * D, mx, D, D, H, inv);
             const float* t = hc_t.p + size_t(b) * TW;
             for (uint32_t s = 0; s < w.n_inject; s++) inj[size_t(b) * H + s] = 2.0f * sigmoid1(t[R + s] * inv);
         });
@@ -1152,57 +1142,64 @@ struct Context::Impl {
                 return st.hist.p + size_t((st.head + (CK - 1) - (lag - b)) % (CK - 1)) * conv_dim;
             };
             const float* cw = L.conv_w.data();
-            const XT* xx = xact(L.qkv_gate, x, D, B);
-            const uint32_t rpt = xx ? sme_rows(L.qkv_gate, B) : chunk_rows(L.qkv_gate, B);
-            const uint32_t nt = (L.qkv_gate.rows + rpt - 1) / rpt;
-            // (beta_alpha has few rows: on the matrix unit its vectors are cut into tasks)
-            const uint32_t bav = xx ? 256 : B, nba = (B + bav - 1) / bav;
-            q_begin();
-            const QAct* qx = xx ? nullptr : qact(x, D, B);
-            then(lhint[l].state);
-            tp.parallel_for(nt + nba, [&](uint32_t t, int) {
-                if (t >= nt) {
-                    const uint32_t v0 = (t - nt) * bav;
-                    if (xx) matmat_sme(L.beta_alpha, *xx, ba.p, 2 * VH, 0, L.beta_alpha.rows, v0, std::min(B, v0 + bav));
-                    else mm(L.beta_alpha, qx, x, D, ba.p, 2 * VH, B, 0, L.beta_alpha.rows);
-                    return;
-                }
-                const uint32_t r0 = t * rpt, r1 = std::min(L.qkv_gate.rows, r0 + rpt);
-                if (xx) matmat_sme(L.qkv_gate, *xx, raw, QZ, r0, r1);
-                else mm(L.qkv_gate, qx, x, D, raw, QZ, B, r0, r1);
-                // causal depthwise conv over time + SiLU on the q|k|v channels
-                const uint32_t c1 = std::min(r1, conv_dim);
-                if (c1 > r0) {
-                    for (uint32_t b = 0; b < B; b++) {
-                        const float* cur = raw + size_t(b) * QZ;
-                        float* cob = co + size_t(b) * conv_dim;
-                        const float* hp[8];
-                        for (uint32_t j = 0; j + 1 < CK; j++) hp[j] = prev(b, CK - 1 - j);
-                        for (uint32_t ch = r0; ch < c1; ch++) {
-                            const float* w = cw + size_t(ch) * CK;
-                            float a = w[CK - 1] * cur[ch];
-                            for (uint32_t j = 0; j + 1 < CK; j++) a += w[j] * hp[j][ch];
-                            cob[ch] = a;
-                        }
-                        silu_inplace(cob + r0, c1 - r0);
+            if (!single && B > 1) {
+                // a batch: the two products, then conv / activations per token
+                Job jb[2] = {{L.qkv_gate, x, D, raw, QZ, B}, {L.beta_alpha, x, D, ba.p, 2 * VH, B}};
+                run_jobs(jb, 2);
+                each_token(0, B, [&](uint32_t b) {
+                    const float* cur = raw + size_t(b) * QZ;
+                    float* cob = co + size_t(b) * conv_dim;
+                    const float* hp[8];
+                    for (uint32_t j = 0; j + 1 < CK; j++) hp[j] = prev(b, CK - 1 - j);
+                    for (uint32_t ch = 0; ch < conv_dim; ch++) {
+                        const float* w = cw + size_t(ch) * CK;
+                        float a = w[CK - 1] * cur[ch];
+                        for (uint32_t j = 0; j + 1 < CK; j++) a += w[j] * hp[j][ch];
+                        cob[ch] = a;
                     }
-                    // one token: its (pre-conv) inputs replace the oldest history entry, which
-                    // the conv above has just read for these channels
-                    if (single) std::memcpy(st.hist.p + size_t(st.head) * conv_dim + r0, raw + r0, (c1 - r0) * sizeof(float));
-                }
-                // output gate rows: sigmoid
-                const uint32_t z0 = std::max(r0, conv_dim);
-                if (r1 > z0)
-                    for (uint32_t b = 0; b < B; b++) sigmoid_inplace(raw + size_t(b) * QZ + z0, r1 - z0);
-            });
-            // the newest (pre-conv) inputs replace the oldest history entries
-            if (single) {
-                st.head = (st.head + 1) % (CK - 1);
-            } else {
+                    silu_inplace(cob, conv_dim);
+                    sigmoid_inplace(raw + size_t(b) * QZ + conv_dim, QZ - conv_dim);
+                });
                 for (uint32_t b = B > CK - 1 ? B - (CK - 1) : 0; b < B; b++) {
                     std::memcpy(st.hist.p + size_t(st.head) * conv_dim, raw + size_t(b) * QZ, conv_dim * sizeof(float));
                     st.head = (st.head + 1) % (CK - 1);
                 }
+            } else {
+                // one token: the conv and activations of a row range run in the task that
+                // produced it
+                const uint32_t rpt = chunk_rows(L.qkv_gate, 1);
+                const uint32_t nt = (L.qkv_gate.rows + rpt - 1) / rpt;
+                q_begin();
+                const QAct* qx = qact(x, D, 1);
+                then(lhint[l].state);
+                tp.parallel_for(nt + 1, [&](uint32_t t, int) {
+                    if (t == nt) {
+                        mm(L.beta_alpha, qx, x, D, ba.p, 2 * VH, 1, 0, L.beta_alpha.rows);
+                        return;
+                    }
+                    const uint32_t r0 = t * rpt, r1 = std::min(L.qkv_gate.rows, r0 + rpt);
+                    mm(L.qkv_gate, qx, x, D, raw, QZ, 1, r0, r1);
+                    // causal depthwise conv over time + SiLU on the q|k|v channels
+                    const uint32_t c1 = std::min(r1, conv_dim);
+                    if (c1 > r0) {
+                        const float* hp[8];
+                        for (uint32_t j = 0; j + 1 < CK; j++) hp[j] = prev(0, CK - 1 - j);
+                        for (uint32_t ch = r0; ch < c1; ch++) {
+                            const float* w = cw + size_t(ch) * CK;
+                            float a = w[CK - 1] * raw[ch];
+                            for (uint32_t j = 0; j + 1 < CK; j++) a += w[j] * hp[j][ch];
+                            co[ch] = a;
+                        }
+                        silu_inplace(co + r0, c1 - r0);
+                        // the token's (pre-conv) inputs replace the oldest history entry, which
+                        // the conv above has just read for these channels
+                        std::memcpy(st.hist.p + size_t(st.head) * conv_dim + r0, raw + r0, (c1 - r0) * sizeof(float));
+                    }
+                    // output gate rows: sigmoid
+                    const uint32_t z0 = std::max(r0, conv_dim);
+                    if (r1 > z0) sigmoid_inplace(raw + z0, r1 - z0);
+                });
+                st.head = (st.head + 1) % (CK - 1);
             }
         }
         {
