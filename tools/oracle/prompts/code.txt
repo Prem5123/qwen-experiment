@@ -1,0 +1,19 @@
+import heapq
+from collections import defaultdict
+
+
+def dijkstra(graph, source):
+    """Shortest distances from source; graph maps node -> [(neighbour, weight)]."""
+    dist = defaultdict(lambda: float("inf"))
+    dist[source] = 0
+    queue = [(0, source)]
+    while queue:
+        d, node = heapq.heappop(queue)
+        if d > dist[node]:
+            continue
+        for neighbour, weight in graph.get(node, []):
+            nd = d + weight
+            if nd < dist[neighbour]:
+                dist[neighbour] = nd
+                heapq.heappush(queue, (nd, neighbour))
+    return dict(dist)

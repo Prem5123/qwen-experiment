@@ -1,0 +1,8 @@
+# model weights (52 GB; fetch them with tools/download_model.py)
+models/
+# build products
+build/
+# editor / OS / Python leftovers
+.DS_Store
+__pycache__/
+*.pyc
